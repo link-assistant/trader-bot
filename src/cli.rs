@@ -71,6 +71,23 @@ pub struct Cli {
     /// Run demo mode with simulated exchange.
     #[arg(long, default_value = "false")]
     pub demo: bool,
+
+    /// Run the monitoring web view: exchange prices vs prediction markets.
+    /// Serves the web view and refreshes data on an interval (issue #14).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR")]
+    pub monitor: bool,
+
+    /// Address the monitoring web view binds to.
+    #[arg(long, default_value = "127.0.0.1", env = "TRADER_BOT_MONITOR_BIND")]
+    pub monitor_bind: String,
+
+    /// Port the monitoring web view listens on.
+    #[arg(long, default_value = "3000", env = "TRADER_BOT_MONITOR_PORT")]
+    pub monitor_port: u16,
+
+    /// Refresh interval in seconds for the monitoring loop.
+    #[arg(long, env = "TRADER_BOT_MONITOR_INTERVAL")]
+    pub monitor_interval: Option<u64>,
 }
 
 impl Cli {
@@ -199,6 +216,14 @@ pub struct RuntimeConfig {
     pub run_once: bool,
     /// Demo mode.
     pub demo: bool,
+    /// Monitoring web view mode.
+    pub monitor: bool,
+    /// Address the monitoring web view binds to.
+    pub monitor_bind: String,
+    /// Port the monitoring web view listens on.
+    pub monitor_port: u16,
+    /// Refresh interval in seconds for the monitoring loop.
+    pub monitor_interval: Option<u64>,
     /// Application config from file.
     pub app_config: Option<AppConfig>,
 }
@@ -220,6 +245,10 @@ impl RuntimeConfig {
             order_delay: cli.order_delay,
             run_once: cli.run_once,
             demo: cli.demo,
+            monitor: cli.monitor,
+            monitor_bind: cli.monitor_bind,
+            monitor_port: cli.monitor_port,
+            monitor_interval: cli.monitor_interval,
             app_config,
         }
     }
@@ -272,6 +301,20 @@ impl RuntimeConfig {
             },
             run_once: getenv_bool("TRADER_BOT_RUN_ONCE", false),
             demo: false,
+            monitor: getenv_bool("TRADER_BOT_MONITOR", false),
+            monitor_bind: getenv("TRADER_BOT_MONITOR_BIND", "127.0.0.1"),
+            monitor_port: std::env::var("TRADER_BOT_MONITOR_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3000),
+            monitor_interval: {
+                let v = getenv_u64("TRADER_BOT_MONITOR_INTERVAL", 0);
+                if v > 0 {
+                    Some(v)
+                } else {
+                    None
+                }
+            },
             app_config: None,
         }
     }

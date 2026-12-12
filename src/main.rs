@@ -10,6 +10,7 @@
 
 use rust_decimal_macros::dec;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, error, info};
 use tracing_subscriber::FmtSubscriber;
 use trader_bot::cli::Cli;
@@ -30,6 +31,13 @@ async fn main() {
 
     info!("Trader Bot v{}", trader_bot::VERSION);
     debug!("CLI options: {:?}", cli);
+
+    // Monitoring web view mode is self-contained (simulated data), so it is
+    // handled before any configuration is loaded.
+    if cli.monitor {
+        monitor_mode(&cli).await;
+        return;
+    }
 
     // Load configuration file if specified
     match cli.load_config() {
@@ -280,4 +288,84 @@ async fn demo_simulation(cli: &Cli) {
     }
 
     info!("Demo complete!");
+}
+
+/// Runs the monitoring web view (issue #14) with simulated data.
+///
+/// Serves the web view at `http://{monitor_bind}:{monitor_port}` and refreshes
+/// exchange prices, prediction-market snapshots, likelihood bands, and the
+/// bot's planned orders on a fixed interval.
+async fn monitor_mode(cli: &Cli) {
+    info!("Running monitoring web view...");
+
+    // Simulated exchange with crypto instruments.
+    let exchange = Arc::new(SimulatedExchange::new("USD"));
+    exchange.add_instrument("BTC-USD", "Bitcoin", dec!(50_000), 1);
+    exchange.add_instrument("ETH-USD", "Ethereum", dec!(3_000), 1);
+    exchange.create_account("monitor_account", dec!(100_000));
+
+    // Simulated prediction markets tracking the same symbols.
+    let provider = Arc::new(SimulatedPredictionProvider::new());
+    provider
+        .add_market(
+            "bitcoin-price-usd",
+            "Will Bitcoin be above $50,000 at the end of the month?",
+            0.62,
+            Some(dec!(50_000)),
+            1_250.0,
+        )
+        .await;
+    provider
+        .add_market(
+            "ethereum-price-usd",
+            "Will Ethereum be above $3,000 at the end of the month?",
+            0.45,
+            Some(dec!(3_000)),
+            860.0,
+        )
+        .await;
+
+    let state = Arc::new(MonitoringState::new());
+
+    // Target allocation so the bot's planned orders are visible in the view.
+    let mut target = DesiredAllocation::new();
+    target.set("BTC-USD", dec!(60));
+    target.set("ETH-USD", dec!(40));
+
+    let interval_secs = cli.monitor_interval.unwrap_or(15);
+    let mut runner = MonitoringRunner::new(
+        Arc::clone(&exchange),
+        Arc::clone(&provider),
+        Arc::clone(&state),
+        vec!["BTC-USD".to_string(), "ETH-USD".to_string()],
+        vec![
+            ("bitcoin-price-usd".to_string(), "BTC-USD".to_string()),
+            ("ethereum-price-usd".to_string(), "ETH-USD".to_string()),
+        ],
+        Duration::from_secs(interval_secs),
+    )
+    .with_plan("monitor_account", target);
+
+    // Refresh once immediately so the view has data on first load.
+    runner.refresh_once().await;
+
+    let bind = cli.monitor_bind.clone();
+    let port = cli.monitor_port;
+    let server = tokio::spawn(async move {
+        trader_bot::monitoring::serve(Arc::clone(&state), &bind, port).await
+    });
+    let refresh = tokio::spawn(async move { runner.run().await });
+
+    tokio::select! {
+        result = server => {
+            if let Err(e) = result {
+                error!("Monitoring server failed: {e}");
+            }
+        }
+        result = refresh => {
+            if let Err(e) = result {
+                error!("Monitoring refresh loop failed: {e}");
+            }
+        }
+    }
 }
