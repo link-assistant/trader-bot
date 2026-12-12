@@ -8,7 +8,7 @@ import {
 } from 'lightweight-charts';
 import { createHeatmapSeries } from '@tradingview/lwc-plugin-heatmap-series';
 import { StreamsPanel } from './streams.js';
-import { cacheAgeSeconds, cacheGet, cachePut } from './cache.js';
+import { cacheGet, cachePut } from './cache.js';
 
 const { createElement, useEffect, useRef, useState } = window.React;
 const html = window.htm.bind(createElement);

@@ -75,11 +75,3 @@ export async function cacheGet(key) {
     return null;
   }
 }
-
-// Age of a cached record in seconds (Infinity when unknown).
-export function cacheAgeSeconds(record) {
-  if (!record || typeof record.storedAt !== 'number') {
-    return Number.POSITIVE_INFINITY;
-  }
-  return (Date.now() - record.storedAt) / 1000;
-}
