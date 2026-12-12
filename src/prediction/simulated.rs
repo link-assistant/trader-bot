@@ -256,6 +256,81 @@ impl PredictionMarketProvider for SimulatedPredictionProvider {
     }
 }
 
+/// Abramowitz & Stegun 7.1.26 error-function approximation (|error| ≤ 1.5e-7).
+fn erf(x: f64) -> f64 {
+    const A: [f64; 5] = [
+        0.254829592,
+        -0.284496736,
+        1.421413741,
+        -1.453152027,
+        1.061405429,
+    ];
+    const P: f64 = 0.3275911;
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / P.mul_add(x, 1.0);
+    let poly = t.mul_add(A[4], A[3]);
+    let poly = t.mul_add(poly, A[2]);
+    let poly = t.mul_add(poly, A[1]);
+    let poly = t.mul_add(poly, A[0]);
+    let poly = t * poly;
+    sign * poly.mul_add(-(-x * x).exp(), 1.0)
+}
+
+/// Standard normal cumulative distribution function Φ(z).
+fn normal_cdf(z: f64) -> f64 {
+    f64::midpoint(1.0, erf(z / f64::sqrt(2.0)))
+}
+
+/// Normal survival probability `P(price > strike)`.
+///
+/// Used to seed simulated/demo strike ladders so the derived price-likelihood
+/// distribution is peaked around the mean like a real prediction market,
+/// instead of the flat ramp hand-picked probabilities produce.
+#[must_use]
+pub fn normal_survival(strike: f64, mean: f64, sigma: f64) -> f64 {
+    if sigma <= 0.0 {
+        return f64::from(strike < mean);
+    }
+    1.0 - normal_cdf((strike - mean) / sigma)
+}
+
+/// Strike offsets (in σ) of the seeded strike ladder.
+const LADDER_SIGMA_STEPS: [f64; 9] = [-2.4, -1.8, -1.2, -0.6, 0.0, 0.6, 1.2, 1.8, 2.4];
+
+/// Seeds a ladder of "will SYMBOL be above $X?" markets around `mean`.
+///
+/// Probabilities come from [`normal_survival`] with σ = `sigma_rel * mean`, so
+/// the derived [`RangeDistribution`](crate::prediction::RangeDistribution)
+/// sees a peaked survival function. Returns the seeded slugs, in strike order.
+pub async fn seed_strike_ladder(
+    provider: &SimulatedPredictionProvider,
+    symbol: &str,
+    mean: f64,
+    sigma_rel: f64,
+) -> Vec<String> {
+    let sigma = mean * sigma_rel;
+    let close_time = Utc::now() + chrono::Duration::days(7);
+    let mut slugs = Vec::with_capacity(LADDER_SIGMA_STEPS.len());
+    for step in LADDER_SIGMA_STEPS {
+        let strike = f64::mul_add(step, sigma, mean);
+        let slug = format!("{symbol}-above-{}", strike.round() as i64);
+        provider
+            .add_range_market(
+                slug.clone(),
+                format!("Will {symbol} be above ${strike:.0} at the end of the month?"),
+                normal_survival(strike, mean, sigma),
+                Some(Decimal::from_f64_retain(strike).unwrap_or_default()),
+                Some(close_time),
+                Some(Decimal::from_f64_retain(mean).unwrap_or_default()),
+                1_000.0,
+            )
+            .await;
+        slugs.push(slug);
+    }
+    slugs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +481,37 @@ mod tests {
         let second = jitter_run().await;
         assert!((first.0 - second.0).abs() < f64::EPSILON);
         assert!((first.1 - second.1).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn normal_survival_is_half_at_mean_and_monotonic() {
+        let mean = 50_000.0;
+        let sigma = 2_500.0;
+        let at_mean = normal_survival(mean, mean, sigma);
+        assert!((at_mean - 0.5).abs() < 1e-6);
+        let lo = normal_survival(44_000.0, mean, sigma);
+        let hi = normal_survival(56_000.0, mean, sigma);
+        assert!(lo > 0.9, "lo={lo}");
+        assert!(hi < 0.02, "hi={hi}");
+        assert!(lo > at_mean && at_mean > hi);
+    }
+
+    #[test]
+    fn normal_survival_degenerates_at_zero_sigma() {
+        assert_eq!(normal_survival(99.0, 100.0, 0.0), 1.0);
+        assert_eq!(normal_survival(100.0, 100.0, 0.0), 0.0);
+    }
+
+    #[tokio::test]
+    async fn seed_strike_ladder_creates_peaked_strikes() {
+        let provider = SimulatedPredictionProvider::new();
+        let slugs = seed_strike_ladder(&provider, "BTC-USD", 50_000.0, 0.05).await;
+        assert_eq!(slugs.len(), 9);
+        assert_eq!(slugs[0], "BTC-USD-above-44000");
+        assert_eq!(slugs[8], "BTC-USD-above-56000");
+        let middle = provider.snapshot(&slugs[4], "BTC-USD").await.unwrap();
+        assert!((middle.probability - 0.5).abs() < 1e-3);
+        let low = provider.snapshot(&slugs[0], "BTC-USD").await.unwrap();
+        assert!(low.probability > 0.9);
     }
 }

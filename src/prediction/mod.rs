@@ -20,7 +20,7 @@ mod types;
 pub use binance::{binance_symbol, BinancePriceProvider, LiveTicker};
 pub use manifold::{ManifoldProvider, DEFAULT_BASE_URL as MANIFOLD_DEFAULT_BASE_URL};
 pub use provider::{PredictionError, PredictionMarketProvider, PredictionResult};
-pub use simulated::SimulatedPredictionProvider;
+pub use simulated::{normal_survival, seed_strike_ladder, SimulatedPredictionProvider};
 pub use types::{
     build_likelihood_bands, build_range_distributions, LikelihoodBand, PredictionMarket,
     PredictionMarketInfo, PredictionSnapshot, PricePercentiles, RangeBucket, RangeDistribution,

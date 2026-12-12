@@ -14,10 +14,18 @@ const html = window.htm.bind(createElement);
 const POLL_MS = 5000;
 const DEFAULT_API_BASE = 'api/v1';
 const DEMO_DATA_URL = 'data/overview.json';
-// Target number of heatmap columns when densifying band snapshots, so the
-// stripes render as continuous horizontal bands instead of narrow cells.
-const STRIPE_COLUMNS = 240;
-const MIN_COLUMN_SECONDS = 60;
+// Stripe column grid: columns are spaced exactly at the price series' bar
+// interval so the heatmap plugin tiles them into continuous horizontal
+// stripes (mismatched spacing renders as separated vertical strips). The
+// cap keeps the column count bounded when the price interval is very small.
+const MAX_STRIPE_COLUMNS = 3000;
+const DEFAULT_BAR_SECONDS = 300;
+// Stripe alpha ramp: equal steps from the first visible level up to the
+// maximum (0.45 — twice as transparent as the old 0.90 cap so the amber
+// price line stays readable over the stripes). The fully transparent (0)
+// step is never used: the ramp starts at the first visible level.
+const STRIPE_MAX_ALPHA = 0.45;
+const STRIPE_ALPHA_STEPS = 9;
 
 /**
  * Resolves the API base URL.
@@ -132,22 +140,102 @@ function interpolateBands(entries, time) {
   return bands;
 }
 
+// Number of equal-width price buckets every band snapshot is resampled onto.
+// Shared grid boundaries make snapshots comparable per index, so the
+// heatmap renders as clean equal-height horizontal stripes.
+const STRIPE_GRID_BUCKETS = 40;
+
+/** Evaluates a piecewise-linear CDF (list of [price, cumulative] points). */
+function cdfAt(cdf, price) {
+  if (price <= cdf[0][0]) {
+    return cdf[0][1];
+  }
+  const last = cdf[cdf.length - 1];
+  if (price >= last[0]) {
+    return last[1];
+  }
+  for (let i = 1; i < cdf.length; i += 1) {
+    if (cdf[i][0] >= price) {
+      const [p0, c0] = cdf[i - 1];
+      const [p1, c1] = cdf[i];
+      return c0 + ((price - p0) / (p1 - p0)) * (c1 - c0);
+    }
+  }
+  return last[1];
+}
+
+/**
+ * Resamples every band snapshot onto one shared, fixed price grid.
+ *
+ * Raw snapshots have per-snapshot bucket boundaries (the distribution shifts
+ * with the price), so interpolating them band-by-band yields mismatched cell
+ * heights. Treating each snapshot as a piecewise-linear density, building its
+ * normalized CDF, and sampling CDF differences over a global grid gives every
+ * snapshot identical boundaries — equal-width buckets — which is what makes
+ * the stripes render as uniform horizontal bands.
+ */
+function resampleBands(entries) {
+  if (entries.length === 0) {
+    return [];
+  }
+  let min = Infinity;
+  let max = -Infinity;
+  for (const entry of entries) {
+    for (const band of entry.bands) {
+      if (band.low < min) min = band.low;
+      if (band.high > max) max = band.high;
+    }
+  }
+  if (!Number.isFinite(min) || max <= min) {
+    return [];
+  }
+  const width = (max - min) / STRIPE_GRID_BUCKETS;
+  const edges = [];
+  for (let i = 0; i <= STRIPE_GRID_BUCKETS; i += 1) {
+    edges.push(min + i * width);
+  }
+  return entries.map((entry) => {
+    const total = entry.bands.reduce((sum, band) => sum + band.probability, 0) || 1;
+    const cdf = [[entry.bands[0].low, 0]];
+    let cumulative = 0;
+    for (const band of entry.bands) {
+      cumulative += band.probability / total;
+      cdf.push([band.high, cumulative]);
+    }
+    const masses = [];
+    for (let i = 0; i < STRIPE_GRID_BUCKETS; i += 1) {
+      const lo = cdfAt(cdf, edges[i]);
+      const hi = cdfAt(cdf, edges[i + 1]);
+      masses.push(Math.max(0, hi - lo));
+    }
+    const massSum = masses.reduce((sum, mass) => sum + mass, 0) || 1;
+    return {
+      time: entry.time,
+      bands: masses.map((mass, i) => ({
+        low: edges[i],
+        high: edges[i + 1],
+        probability: mass / massSum,
+      })),
+    };
+  });
+}
+
 /**
  * Densifies band snapshots into a continuous stripe field.
  *
- * Raw band history has one heatmap column per refresh, which renders as
- * narrow vertical cells. Interpolating between snapshots — and extending
- * the last snapshot to the prediction markets' resolution horizon — produces
- * dense contiguous columns so the stripes read as horizontal bands.
+ * Columns are spaced at the price series' bar interval (`priceStep`) so the
+ * heatmap plugin tiles them into contiguous columns; interpolating between
+ * snapshots — and extending the last snapshot to the prediction markets'
+ * resolution horizon — keeps the stripes reading as horizontal bands.
  */
-function densifyStripes(entries, horizon) {
+function densifyStripes(entries, horizon, priceStep) {
   if (entries.length === 0) {
     return [];
   }
   const start = entries[0].time;
   const end = Math.max(entries[entries.length - 1].time, horizon ?? 0);
   const span = Math.max(1, end - start);
-  const step = Math.max(MIN_COLUMN_SECONDS, Math.floor(span / STRIPE_COLUMNS));
+  const step = Math.max(priceStep, Math.floor(span / MAX_STRIPE_COLUMNS));
 
   const columns = [];
   for (let time = start; time < end; time += step) {
@@ -230,12 +318,19 @@ function createChartView(container) {
 
   // Blue horizontal stripes: opacity tracks the prediction-market likelihood.
   // Alpha is normalized against the strongest band currently on screen so
-  // even low-mass distributions render with visible contrast.
+  // even low-mass distributions render with visible contrast. The ramp uses
+  // equal steps (0.05 apart) from the first visible level up to
+  // STRIPE_MAX_ALPHA; the fully transparent (0) step is unused.
   let stripeMax = 1;
   const heatmap = createHeatmapSeries(chart, {
     cellShader: (amount) => {
+      if (!(amount > 0)) {
+        return 'rgba(41, 98, 255, 0)';
+      }
       const t = Math.min(1, Math.max(0, amount / stripeMax));
-      return `rgba(41, 98, 255, ${(0.04 + 0.86 * t).toFixed(3)})`;
+      const level = Math.max(1, Math.ceil(t * STRIPE_ALPHA_STEPS));
+      const alpha = (STRIPE_MAX_ALPHA * level) / STRIPE_ALPHA_STEPS;
+      return `rgba(41, 98, 255, ${alpha.toFixed(3)})`;
     },
     cellGap: 0,
     cellBorderWidth: 0,
@@ -279,7 +374,17 @@ function createChartView(container) {
         .filter((entry) => entry.time !== null && entry.bands.length > 0)
         .sort((a, b) => a.time - b.time);
 
-      const stripes = densifyStripes(bandEntries, horizon);
+      // Resample onto a shared price grid so every column has identical,
+      // equal-width bands (clean horizontal stripes), and space the columns
+      // at the price series' bar interval so the heatmap tiles continuously.
+      let priceStep = DEFAULT_BAR_SECONDS;
+      if (points.length > 1) {
+        const averageDelta = (points[points.length - 1].time - points[0].time) / (points.length - 1);
+        if (averageDelta > 0) {
+          priceStep = Math.round(averageDelta);
+        }
+      }
+      const stripes = densifyStripes(resampleBands(bandEntries), horizon, priceStep);
       let maxAmount = 0.01;
       for (const column of stripes) {
         for (const cell of column.cells) {

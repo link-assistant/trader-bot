@@ -16,6 +16,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 use trader_bot::cli::Cli;
 use trader_bot::domain::{DesiredAllocation, PlannedOrder, PlannedOrders};
+use trader_bot::prediction::seed_strike_ladder;
 use trader_bot::prediction::BinancePriceProvider;
 use trader_bot::prelude::*;
 use trader_bot::simulator::{PriceModel, SimulatedExchange};
@@ -350,32 +351,19 @@ async fn monitor_mode(cli: &Cli) {
             run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
         }
         "simulated" => {
-            // Simulated prediction markets tracking the same symbols.
+            // Simulated prediction markets tracking the same symbols: a strike
+            // ladder per symbol (normal survival around the mean) so the
+            // derived price-likelihood distribution is peaked like a real
+            // market instead of a single flat strike.
             let provider = Arc::new(SimulatedPredictionProvider::new());
-            provider
-                .add_market(
-                    "bitcoin-price-usd",
-                    "Will Bitcoin be above $50,000 at the end of the month?",
-                    0.62,
-                    Some(dec!(50_000)),
-                    1_250.0,
-                )
-                .await;
-            provider
-                .add_market(
-                    "ethereum-price-usd",
-                    "Will Ethereum be above $3,000 at the end of the month?",
-                    0.45,
-                    Some(dec!(3_000)),
-                    860.0,
-                )
-                .await;
+            let mut markets: Vec<(String, String)> = Vec::new();
+            for (symbol, mean) in [("BTC-USD", 50_000.0_f64), ("ETH-USD", 3_000.0)] {
+                for slug in seed_strike_ladder(&provider, symbol, mean, 0.05).await {
+                    markets.push((slug, symbol.to_string()));
+                }
+            }
 
             let symbols = vec!["BTC-USD".to_string(), "ETH-USD".to_string()];
-            let markets = vec![
-                ("bitcoin-price-usd".to_string(), "BTC-USD".to_string()),
-                ("ethereum-price-usd".to_string(), "ETH-USD".to_string()),
-            ];
             let exchange = build_exchange(&symbols);
             run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
         }

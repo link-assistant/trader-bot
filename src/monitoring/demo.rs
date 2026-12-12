@@ -19,7 +19,9 @@ use rust_decimal_macros::dec;
 use crate::domain::{
     Money, OrderDirection, OrderStatus, OrderType, PlannedOrder, PlannedOrders, Position, Wallet,
 };
-use crate::prediction::{build_likelihood_bands, build_range_distributions, PredictionSnapshot};
+use crate::prediction::{
+    build_likelihood_bands, build_range_distributions, normal_survival, PredictionSnapshot,
+};
 
 use super::runner::{BAND_COUNT, BAND_SPREAD, RANGE_BUCKETS};
 use super::server::OverviewResponse;
@@ -59,70 +61,121 @@ struct DemoMarket {
     symbol: &'static str,
     /// Strike price the market resolves on.
     strike: f64,
-    /// Starting probability, random-walked per snapshot.
-    start_probability: f64,
 }
 
-/// Demo markets: four BTC strikes and four ETH strikes, so the derived
-/// price-likelihood distribution spans the whole range (review item 7).
-const DEMO_MARKETS: [DemoMarket; 8] = [
+/// Relative σ of the demo distribution (weekly horizon, like real markets).
+const DEMO_SIGMA_REL: f64 = 0.05;
+
+/// Demo markets: nine BTC strikes and seven ETH strikes spanning ~±2.4σ
+/// (σ = 5%), so the derived price-likelihood distribution is peaked around
+/// the mean like a real prediction market (review item 7 / "closer to
+/// reality").
+const DEMO_MARKETS: [DemoMarket; 16] = [
     DemoMarket {
-        slug: "demo-btc-above-47k",
-        market_id: "demo-btc-47k",
+        slug: "demo-btc-above-44000",
+        market_id: "demo-btc-44000",
+        symbol: "BTC-USD",
+        strike: 44_000.0,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-45500",
+        market_id: "demo-btc-45500",
+        symbol: "BTC-USD",
+        strike: 45_500.0,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-47000",
+        market_id: "demo-btc-47000",
         symbol: "BTC-USD",
         strike: 47_000.0,
-        start_probability: 0.80,
     },
     DemoMarket {
-        slug: "demo-btc-above-50k",
-        market_id: "demo-btc-50k",
+        slug: "demo-btc-above-48500",
+        market_id: "demo-btc-48500",
+        symbol: "BTC-USD",
+        strike: 48_500.0,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-50000",
+        market_id: "demo-btc-50000",
         symbol: "BTC-USD",
         strike: 50_000.0,
-        start_probability: 0.62,
     },
     DemoMarket {
-        slug: "demo-btc-above-53k",
-        market_id: "demo-btc-53k",
+        slug: "demo-btc-above-51500",
+        market_id: "demo-btc-51500",
+        symbol: "BTC-USD",
+        strike: 51_500.0,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-53000",
+        market_id: "demo-btc-53000",
         symbol: "BTC-USD",
         strike: 53_000.0,
-        start_probability: 0.35,
     },
     DemoMarket {
-        slug: "demo-btc-above-56k",
-        market_id: "demo-btc-56k",
+        slug: "demo-btc-above-54500",
+        market_id: "demo-btc-54500",
+        symbol: "BTC-USD",
+        strike: 54_500.0,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-56000",
+        market_id: "demo-btc-56000",
         symbol: "BTC-USD",
         strike: 56_000.0,
-        start_probability: 0.12,
     },
     DemoMarket {
-        slug: "demo-eth-above-2700",
-        market_id: "demo-eth-2700",
+        slug: "demo-eth-above-2640",
+        market_id: "demo-eth-2640",
         symbol: "ETH-USD",
-        strike: 2_700.0,
-        start_probability: 0.75,
+        strike: 2_640.0,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-2760",
+        market_id: "demo-eth-2760",
+        symbol: "ETH-USD",
+        strike: 2_760.0,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-2880",
+        market_id: "demo-eth-2880",
+        symbol: "ETH-USD",
+        strike: 2_880.0,
     },
     DemoMarket {
         slug: "demo-eth-above-3000",
         market_id: "demo-eth-3000",
         symbol: "ETH-USD",
         strike: 3_000.0,
-        start_probability: 0.45,
     },
     DemoMarket {
-        slug: "demo-eth-above-3300",
-        market_id: "demo-eth-3300",
+        slug: "demo-eth-above-3120",
+        market_id: "demo-eth-3120",
         symbol: "ETH-USD",
-        strike: 3_300.0,
-        start_probability: 0.25,
+        strike: 3_120.0,
     },
     DemoMarket {
-        slug: "demo-eth-above-3600",
-        market_id: "demo-eth-3600",
+        slug: "demo-eth-above-3240",
+        market_id: "demo-eth-3240",
         symbol: "ETH-USD",
-        strike: 3_600.0,
-        start_probability: 0.10,
+        strike: 3_240.0,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-3360",
+        market_id: "demo-eth-3360",
+        symbol: "ETH-USD",
+        strike: 3_360.0,
     },
 ];
+
+/// Base price of a demo symbol (the distribution's mean).
+fn demo_mean(symbol: &str) -> f64 {
+    DEMO_SYMBOLS
+        .iter()
+        .find(|(sym, _, _)| *sym == symbol)
+        .map_or(0.0, |&(_, base, _)| base)
+}
 
 /// Account the demo planned orders belong to.
 const DEMO_ACCOUNT: &str = "monitor_account";
@@ -229,7 +282,8 @@ fn generate_snapshots(
     reference_time: DateTime<Utc>,
 ) -> Vec<PredictionSnapshot> {
     let start = reference_time - Duration::hours(24);
-    let mut probability = market.start_probability;
+    let mean = demo_mean(market.symbol);
+    let mut probability = normal_survival(market.strike, mean, mean * DEMO_SIGMA_REL);
     let mut volume = 400.0;
     let mut snapshots = Vec::with_capacity(DEMO_SNAPSHOTS);
 
@@ -541,10 +595,10 @@ mod tests {
         assert_eq!(history["BTC-USD"].len(), DEMO_POINTS);
         assert_eq!(history["ETH-USD"].len(), DEMO_POINTS);
 
-        // Four strike-based markets per symbol.
+        // Nine BTC strikes and seven ETH strikes per symbol.
         let predictions = state.predictions().await;
-        assert_eq!(predictions["BTC-USD"].len(), 4 * DEMO_SNAPSHOTS);
-        assert_eq!(predictions["ETH-USD"].len(), 4 * DEMO_SNAPSHOTS);
+        assert_eq!(predictions["BTC-USD"].len(), 9 * DEMO_SNAPSHOTS);
+        assert_eq!(predictions["ETH-USD"].len(), 7 * DEMO_SNAPSHOTS);
         for snapshots in predictions.values() {
             for snapshot in snapshots {
                 assert!(snapshot.probability >= 0.0 && snapshot.probability <= 1.0);

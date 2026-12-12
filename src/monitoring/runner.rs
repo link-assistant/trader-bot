@@ -29,7 +29,10 @@ use super::state::{MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint,
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Price spread (relative to the current price) covered by the stripes.
-pub const BAND_SPREAD: f64 = 0.05;
+///
+/// Wide enough to span ~2.4σ of a typical weekly prediction distribution so
+/// the stripes show a visible peak-to-tail gradient instead of a flat top.
+pub const BAND_SPREAD: f64 = 0.12;
 
 /// Number of horizontal stripes drawn around the current price.
 pub const BAND_COUNT: usize = 12;
