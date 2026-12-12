@@ -37,11 +37,16 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      # Skipped on branches that don't carry the demo yet (e.g. `main` until
+      # this PR merges), so the workflow stays green instead of failing on a
+      # missing `web/` directory.
       - name: Upload demo artifact
+        if: hashFiles('web/index.html') != ''
         uses: actions/upload-pages-artifact@v3
         with:
           path: web
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: hashFiles('web/index.html') != ''
         uses: actions/deploy-pages@v4
