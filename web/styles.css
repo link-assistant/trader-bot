@@ -59,6 +59,20 @@ header h1 {
   cursor: help;
 }
 
+/* Cached-payload badge: same pill as the demo badge, amber to signal
+   "last good data, live API currently unreachable". */
+.stale-badge {
+  background: rgba(255, 167, 38, 0.15);
+  color: #ffb74d;
+  border-color: #ffa726;
+}
+
+/* Live exchange stream prices: tabular figures keep the column aligned. */
+.stream-price {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
 .tabs {
   display: flex;
   gap: 8px;

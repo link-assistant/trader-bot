@@ -112,6 +112,18 @@ pub struct Cli {
     #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR_LIVE_PRICES")]
     pub monitor_live_prices: bool,
 
+    /// Cache TTL in seconds for collected live feed data.
+    ///
+    /// Refreshes inside the TTL window reuse the cached batch instead of
+    /// re-hitting the venue; when the venue is unreachable the last good
+    /// batch is served as a stale fallback. `0` disables the cache.
+    #[arg(
+        long,
+        default_value_t = crate::monitoring::DEFAULT_CACHE_TTL_SECS,
+        env = "TRADER_BOT_MONITOR_CACHE_TTL"
+    )]
+    pub monitor_cache_ttl: u64,
+
     /// Write a deterministic demo overview JSON to the given path and exit.
     ///
     /// Used to (re)generate `web/data/overview.json`, the static payload
@@ -262,6 +274,8 @@ pub struct RuntimeConfig {
     pub monitor_cors: bool,
     /// Live Binance prices enabled for the monitoring view.
     pub monitor_live_prices: bool,
+    /// Cache TTL in seconds for collected live feed data (0 disables).
+    pub monitor_cache_ttl: u64,
     /// Path to write the demo overview JSON to (GitHub Pages demo data).
     pub monitor_export: Option<PathBuf>,
     /// Application config from file.
@@ -293,6 +307,7 @@ impl RuntimeConfig {
             monitor_market: cli.monitor_market,
             monitor_cors: cli.monitor_cors,
             monitor_live_prices: cli.monitor_live_prices,
+            monitor_cache_ttl: cli.monitor_cache_ttl,
             monitor_export: cli.monitor_export,
             app_config,
         }
@@ -375,6 +390,10 @@ impl RuntimeConfig {
             },
             monitor_cors: getenv_bool("TRADER_BOT_MONITOR_CORS", false),
             monitor_live_prices: getenv_bool("TRADER_BOT_MONITOR_LIVE_PRICES", false),
+            monitor_cache_ttl: getenv_u64(
+                "TRADER_BOT_MONITOR_CACHE_TTL",
+                crate::monitoring::DEFAULT_CACHE_TTL_SECS,
+            ),
             monitor_export: std::env::var("TRADER_BOT_MONITOR_EXPORT")
                 .ok()
                 .map(PathBuf::from),

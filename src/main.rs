@@ -493,6 +493,13 @@ async fn run_monitor<E, P>(
     if cli.monitor_live_prices {
         runner = runner.with_live_prices(Arc::new(BinancePriceProvider::new()));
         info!("Live Binance prices enabled (R5)");
+        if cli.monitor_cache_ttl > 0 {
+            runner = runner.with_price_cache(Duration::from_secs(cli.monitor_cache_ttl));
+            info!(
+                "Live price cache enabled (TTL: {}s; --monitor-cache-ttl 0 disables)",
+                cli.monitor_cache_ttl
+            );
+        }
     }
 
     info!("Prediction venue: {} ({})", provider.name(), provider.id());

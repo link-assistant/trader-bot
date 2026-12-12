@@ -13,16 +13,17 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::domain::{DesiredAllocation, Money, PlannedOrder, PlannedOrders};
 use crate::exchange::ExchangeProvider;
 use crate::prediction::{
-    build_likelihood_bands, build_range_distributions, BinancePriceProvider, PredictionMarket,
-    PredictionMarketProvider, PredictionSnapshot,
+    build_likelihood_bands, build_range_distributions, BinancePriceProvider, LiveTicker,
+    PredictionMarket, PredictionMarketProvider, PredictionSnapshot,
 };
 use crate::strategy::{BalancerConfig, BalancerEngine, RebalancePlan};
 
+use super::cache::TtlCache;
 use super::state::{MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot};
 
 /// Default refresh interval for the monitoring loop.
@@ -123,6 +124,7 @@ where
     plan: Option<PlanConfig>,
     live_prices: Option<Arc<BinancePriceProvider>>,
     market_cache: Vec<CachedMarket>,
+    price_cache: Option<Arc<TtlCache<Vec<LiveTicker>>>>,
 }
 
 impl<E, P> MonitoringRunner<E, P>
@@ -154,7 +156,19 @@ where
             plan: None,
             live_prices: None,
             market_cache: Vec::new(),
+            price_cache: None,
         }
+    }
+
+    /// Enables the live-price TTL cache (data collection with caching).
+    ///
+    /// A refresh inside the TTL window reuses the fresh cached batch instead
+    /// of re-hitting the venue; when the venue is unreachable the last good
+    /// batch is served as a stale fallback so the view keeps real data.
+    #[must_use]
+    pub fn with_price_cache(mut self, ttl: Duration) -> Self {
+        self.price_cache = Some(Arc::new(TtlCache::new(ttl)));
+        self
     }
 
     /// Adds a dry-run rebalancing plan to monitor.
@@ -263,39 +277,32 @@ where
     }
 
     /// Fetches live tickers and overrides the exchange prices (R5).
+    ///
+    /// With a price cache enabled, a refresh inside the TTL window reuses the
+    /// fresh cached batch (no HTTP), and a venue failure falls back to the
+    /// last good batch so the chart keeps real collected data.
     async fn refresh_live_prices(&self, now: DateTime<Utc>) {
         let Some(provider) = &self.live_prices else {
             return;
         };
+        let cache_key = self.symbols.join(",");
+
+        // Fresh cached batch: skip the venue entirely (no health record —
+        // nothing was fetched this cycle).
+        if let Some(cache) = &self.price_cache {
+            if let Some(tickers) = cache.fresh(&cache_key, now) {
+                debug!("serving {} cached live tickers", tickers.len());
+                self.apply_live_tickers(&tickers, now).await;
+                return;
+            }
+        }
+
         match provider.tickers(&self.symbols).await {
             Ok(tickers) => {
-                let mut recorded = 0;
-                for ticker in tickers {
-                    let last = Decimal::from_f64_retain(ticker.last_price).unwrap_or_default();
-                    let price = Money::new(last, "USD");
-                    if let Err(e) = self
-                        .exchange
-                        .override_price(&ticker.symbol, price.clone())
-                        .await
-                    {
-                        warn!("failed to override price for {}: {e}", ticker.symbol);
-                        continue;
-                    }
-                    let high = Decimal::from_f64_retain(ticker.high_24h);
-                    let low = Decimal::from_f64_retain(ticker.low_24h);
-                    self.state
-                        .record_price(PricePoint {
-                            symbol: ticker.symbol.clone(),
-                            last_price: price,
-                            bid: None,
-                            ask: None,
-                            high_24h: high.map(|value| Money::new(value, "USD")),
-                            low_24h: low.map(|value| Money::new(value, "USD")),
-                            updated_at: now,
-                        })
-                        .await;
-                    recorded += 1;
+                if let Some(cache) = &self.price_cache {
+                    cache.insert(&cache_key, tickers.clone(), now);
                 }
+                let recorded = self.apply_live_tickers(&tickers, now).await;
                 if recorded > 0 {
                     self.state.record_feed_success(FEED_LIVE_PRICES, now).await;
                 } else {
@@ -305,12 +312,66 @@ where
                 }
             }
             Err(e) => {
+                // Stale fallback: keep showing the last collected tickers
+                // while the feed health honestly records the failure.
+                if let Some(cache) = &self.price_cache {
+                    if let Some(entry) = cache.stale(&cache_key) {
+                        warn!(
+                            "live price feed failed: {e}; serving {} cached tickers from {}",
+                            entry.value.len(),
+                            entry.stored_at
+                        );
+                        self.apply_live_tickers(&entry.value, now).await;
+                        self.state
+                            .record_feed_failure(
+                                FEED_LIVE_PRICES,
+                                &format!("{e}; served {} stale cached tickers", entry.value.len()),
+                                now,
+                            )
+                            .await;
+                        return;
+                    }
+                }
                 warn!("live price feed failed: {e}");
                 self.state
                     .record_feed_failure(FEED_LIVE_PRICES, &e.to_string(), now)
                     .await;
             }
         }
+    }
+
+    /// Applies live tickers to the exchange and the recorded state.
+    ///
+    /// Returns how many prices were recorded.
+    async fn apply_live_tickers(&self, tickers: &[LiveTicker], now: DateTime<Utc>) -> usize {
+        let mut recorded = 0;
+        for ticker in tickers {
+            let last = Decimal::from_f64_retain(ticker.last_price).unwrap_or_default();
+            let price = Money::new(last, "USD");
+            if let Err(e) = self
+                .exchange
+                .override_price(&ticker.symbol, price.clone())
+                .await
+            {
+                warn!("failed to override price for {}: {e}", ticker.symbol);
+                continue;
+            }
+            let high = Decimal::from_f64_retain(ticker.high_24h);
+            let low = Decimal::from_f64_retain(ticker.low_24h);
+            self.state
+                .record_price(PricePoint {
+                    symbol: ticker.symbol.clone(),
+                    last_price: price,
+                    bid: None,
+                    ask: None,
+                    high_24h: high.map(|value| Money::new(value, "USD")),
+                    low_24h: low.map(|value| Money::new(value, "USD")),
+                    updated_at: now,
+                })
+                .await;
+            recorded += 1;
+        }
+        recorded
     }
 
     /// Pulls the latest market data for every tracked symbol.
@@ -520,9 +581,48 @@ fn plan_to_orders(plan: &RebalancePlan, account_id: &str) -> PlannedOrders {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prediction::SimulatedPredictionProvider;
+    use crate::prediction::{BinancePriceProvider, SimulatedPredictionProvider};
     use crate::simulator::SimulatedExchange;
+    use axum::response::IntoResponse;
     use rust_decimal_macros::dec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Spawns a ticker fixture that counts requests and starts returning
+    /// HTTP 500 once `fail_after` requests have been served.
+    async fn spawn_counting_ticker_fixture(fail_after: usize) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v3/ticker/24hr",
+            axum::routing::get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let hit = counter.fetch_add(1, Ordering::SeqCst);
+                    if hit >= fail_after {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    } else {
+                        axum::Json(serde_json::json!([{
+                            "symbol": "BTCUSDT",
+                            "priceChange": "123.45",
+                            "lastPrice": "99338.02",
+                            "highPrice": "100500.00",
+                            "lowPrice": "98000.10",
+                            "volume": "1234.567",
+                        }]))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fixture");
+        });
+        (format!("http://{addr}"), hits)
+    }
 
     async fn setup() -> (Arc<SimulatedExchange>, Arc<SimulatedPredictionProvider>) {
         let exchange = SimulatedExchange::new("USD");
@@ -721,5 +821,71 @@ mod tests {
         let health = state.feed_health().await;
         assert!(!health[FEED_EXCHANGE].up);
         assert!(!health[FEED_PREDICTIONS].up);
+    }
+
+    #[tokio::test]
+    async fn price_cache_serves_fresh_batch_without_refetching() {
+        let (exchange, provider) = setup().await;
+        let state = Arc::new(MonitoringState::new());
+        let (base_url, hits) = spawn_counting_ticker_fixture(usize::MAX).await;
+        let mut runner = MonitoringRunner::new(
+            Arc::clone(&exchange),
+            Arc::clone(&provider),
+            Arc::clone(&state),
+            vec!["BTC-USD".to_string()],
+            vec![("btc-50k".to_string(), "BTC-USD".to_string())],
+            Duration::from_secs(1),
+        )
+        .with_live_prices(Arc::new(BinancePriceProvider::with_base_url(base_url)))
+        .with_price_cache(Duration::from_secs(60));
+
+        runner.refresh_once().await;
+        runner.refresh_once().await;
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the second refresh must reuse the fresh cached batch"
+        );
+        let health = state.feed_health().await;
+        assert!(health[FEED_LIVE_PRICES].up);
+    }
+
+    #[tokio::test]
+    async fn price_cache_serves_stale_batch_when_feed_fails() {
+        let (exchange, provider) = setup().await;
+        let state = Arc::new(MonitoringState::new());
+        // The fixture fails from the second request onward.
+        let (base_url, _hits) = spawn_counting_ticker_fixture(1).await;
+        let mut runner = MonitoringRunner::new(
+            Arc::clone(&exchange),
+            Arc::clone(&provider),
+            Arc::clone(&state),
+            vec!["BTC-USD".to_string()],
+            vec![("btc-50k".to_string(), "BTC-USD".to_string())],
+            Duration::from_secs(1),
+        )
+        .with_live_prices(Arc::new(BinancePriceProvider::with_base_url(base_url)))
+        .with_price_cache(Duration::from_millis(1));
+
+        // First refresh succeeds and primes the cache.
+        runner.refresh_once().await;
+        // Let the TTL expire so the next refresh must hit the venue.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Second refresh: the venue fails, the stale cached batch is served.
+        runner.refresh_once().await;
+
+        let health = state.feed_health().await;
+        assert!(!health[FEED_LIVE_PRICES].up);
+        let last_error = health[FEED_LIVE_PRICES]
+            .last_error
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            last_error.contains("stale"),
+            "expected the stale-cache note in the feed error, got: {last_error}"
+        );
+        // The stale prices still reach the recorded state.
+        assert_eq!(state.prices().await.len(), 1);
     }
 }

@@ -7,6 +7,8 @@ import {
   createSeriesMarkers,
 } from 'lightweight-charts';
 import { createHeatmapSeries } from '@tradingview/lwc-plugin-heatmap-series';
+import { StreamsPanel } from './streams.js';
+import { cacheAgeSeconds, cacheGet, cachePut } from './cache.js';
 
 const { createElement, useEffect, useRef, useState } = window.React;
 const html = window.htm.bind(createElement);
@@ -14,6 +16,8 @@ const html = window.htm.bind(createElement);
 const POLL_MS = 5000;
 const DEFAULT_API_BASE = 'api/v1';
 const DEMO_DATA_URL = 'data/overview.json';
+// IndexedDB key for the last good overview payload (web/cache.js).
+const OVERVIEW_CACHE_KEY = 'overview';
 // Stripe column grid: columns are spaced exactly at the price series' bar
 // interval so the heatmap plugin tiles them into continuous horizontal
 // stripes (mismatched spacing renders as separated vertical strips). The
@@ -762,6 +766,7 @@ function App() {
   const [symbol, setSymbol] = useState(null);
   const [error, setError] = useState(null);
   const [demo, setDemo] = useState(false);
+  const [stale, setStale] = useState(false);
   const [lastFetch, setLastFetch] = useState(null);
   const containerRef = useRef(null);
   const viewRef = useRef(null);
@@ -786,8 +791,12 @@ function App() {
         }
         setData(overview);
         setDemo(false);
+        setStale(false);
         setError(null);
         setLastFetch(new Date());
+        // Persist the payload in IndexedDB so an API outage or a server
+        // restart can serve the last good data instead of the static demo.
+        cachePut(OVERVIEW_CACHE_KEY, overview);
         // Health is best-effort: a missing health endpoint must not break the
         // main view.
         try {
@@ -799,8 +808,23 @@ function App() {
         if (cancelled) {
           return;
         }
-        // Live API unreachable: fall back to the static demo payload so the
-        // view still works (e.g. the GitHub Pages deployment).
+        // Live API unreachable: first try the IndexedDB cache (last good
+        // payload, marked stale), then fall back to the static demo payload
+        // so the view still works (e.g. the GitHub Pages deployment).
+        const cached = await cacheGet(OVERVIEW_CACHE_KEY);
+        if (cached && cached.value) {
+          if (cancelled) {
+            return;
+          }
+          setData(cached.value);
+          setDemo(false);
+          setStale(true);
+          setHealth(null);
+          setError(null);
+          setLastFetch(new Date(cached.storedAt));
+          // Keep polling: the API may come back.
+          return;
+        }
         try {
           const demoOverview = await fetchJson(DEMO_DATA_URL);
           if (cancelled) {
@@ -809,6 +833,7 @@ function App() {
           setData(demoOverview);
           setDemo(true);
           demoRef.current = true;
+          setStale(false);
           setHealth(null);
           setError(null);
           setLastFetch(new Date());
@@ -878,6 +903,16 @@ function App() {
                 title="No live API reachable — showing the static demo payload"
                 >demo</span>`
             : null}
+          ${stale
+            ? html`<span
+                class="demo-badge stale-badge"
+                title="Live API unreachable — showing the last payload from the browser cache"
+                >cached${
+                  lastFetch
+                    ? html` · ${Math.round(ageSeconds(lastFetch.toISOString()))}s old`
+                    : null
+                }</span>`
+            : null}
           ${error
             ? html`<span class="error">refresh failed: ${error}</span>`
             : html`<span class="muted">
@@ -894,6 +929,7 @@ function App() {
         : null}
       <${Legend} />
       <div ref=${containerRef} class="chart"></div>
+      <${StreamsPanel} symbol=${symbol} />
       <div class="panel-grid">
         <${WalletPanel} wallet=${data ? data.wallet : null} />
         <${HealthPanel} health=${health} />

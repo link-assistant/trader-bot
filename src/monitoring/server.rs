@@ -13,7 +13,8 @@
 //! - `GET /api/v1/orders` — the bot's planned orders
 //! - `GET /api/v1/trading` — wallet, positions and placed orders (R6)
 //! - `GET /api/v1/overview` — everything above in one payload
-//! - `GET /`, `/app.js`, `/styles.css`, `/favicon.svg` — the web view itself
+//! - `GET /`, `/app.js`, `/streams.js`, `/cache.js`, `/styles.css`,
+//!   `/favicon.svg` — the web view itself
 //!
 //! CORS is off by default (same-origin only) and enabled with `--monitor-cors`.
 
@@ -41,6 +42,8 @@ use crate::prediction::{LikelihoodBand, PredictionSnapshot, RangeDistribution};
 /// Embedded frontend assets (no build step required).
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
+const STREAMS_JS: &str = include_str!("../../web/streams.js");
+const CACHE_JS: &str = include_str!("../../web/cache.js");
 const STYLES_CSS: &str = include_str!("../../web/styles.css");
 const DEMO_OVERVIEW_JSON: &str = include_str!("../../web/data/overview.json");
 
@@ -315,6 +318,22 @@ async fn app_js() -> impl IntoResponse {
     )
 }
 
+/// Exchange-stream module: `GET /streams.js`.
+async fn streams_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        STREAMS_JS,
+    )
+}
+
+/// Browser cache module: `GET /cache.js`.
+async fn cache_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        CACHE_JS,
+    )
+}
+
 /// Frontend styles: `GET /styles.css`.
 async fn styles_css() -> impl IntoResponse {
     (
@@ -362,6 +381,8 @@ pub fn router(state: Arc<MonitoringState>, cors: bool) -> Router {
         .route("/api/v1/overview", get(overview))
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/streams.js", get(streams_js))
+        .route("/cache.js", get(cache_js))
         .route("/styles.css", get(styles_css))
         .route("/favicon.svg", get(favicon))
         .route("/data/overview.json", get(demo_overview));

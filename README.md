@@ -255,6 +255,13 @@ trader-bot
     default false
     env TRADER_BOT_MONITOR_LIVE_PRICES
 
+  --monitor-cache-ttl <seconds>
+    Cache TTL for collected live feed data: refreshes inside the TTL window
+    reuse the cached batch instead of re-hitting the venue, and a venue
+    failure serves the last good batch as a stale fallback (0 disables)
+    default 10
+    env TRADER_BOT_MONITOR_CACHE_TTL
+
   --monitor-export <path>
     Write a deterministic demo overview JSON to the given path and exit
     (regenerates web/data/overview.json for the static demo)
@@ -285,6 +292,13 @@ outcome spanning the markets' resolution horizon, p10/p90 price overlays
 derived from the prediction distribution, and panels for wallet, positions,
 order activity and feed health. A JSON API (`/api/v1/...`, including
 Prometheus-style `/api/v1/metrics` and `/api/v1/health`) backs the frontend.
+
+The view also streams live prices directly from the browser over public
+WebSocket feeds (Binance, Kraken, Coinbase, Bitfinex — no API keys, no
+proxy) in the "Live exchange streams" panel. Collected feed data is cached
+server-side (`--monitor-cache-ttl`, stale-on-error fallback) and the last
+good overview payload is cached in the browser's IndexedDB, so an API outage
+or a server restart keeps showing real data instead of gaps.
 
 A static demo of the same view is deployed to GitHub Pages; when the live API
 is unreachable the frontend falls back to the committed demo payload

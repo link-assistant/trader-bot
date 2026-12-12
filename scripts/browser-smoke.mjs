@@ -78,17 +78,30 @@ try {
         return;
       }
     }
+    // The live exchange streams open direct WebSocket connections; whether a
+    // venue is reachable depends on the network environment (geo-blocks,
+    // offline CI runners), so handshake failures are tolerated — the panel
+    // degrades to an error row instead of breaking the page.
+    if (/WebSocket connection/i.test(message.text())) {
+      return;
+    }
     consoleErrors.push(message.text());
   });
   page.on('pageerror', (error) => {
     consoleErrors.push(`pageerror: ${error.message}`);
   });
 
-  await page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 });
+  // domcontentloaded (not networkidle0): the exchange streams keep WebSocket
+  // connections open, which can hold networkidle off indefinitely. The
+  // explicit waits below cover app mounting.
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 
   // The React app must mount and render the chart canvas (guards the blank
   // page regression from review item 1).
   await page.waitForSelector('.chart canvas', { timeout: 15_000 });
+
+  // The exchange-stream panel must mount (streams.js loaded and rendered).
+  await page.waitForSelector('.stream-price', { timeout: 15_000 });
 
   // The header must render (proves React mounted, not just an empty div).
   const headerText = await page.$eval('header h1', (el) => el.textContent);
