@@ -8,8 +8,8 @@
 //! 3. Configuration file (--config or TRADER_BOT_CONFIG)
 //! 4. Default values
 
+use crate::config::{auto_load_lenv, getenv, getenv_bool, getenv_u64};
 use crate::config::{AppConfig, ConfigError};
-use crate::lino_args::{auto_load_lenv, getenv, getenv_bool, getenv_u64};
 use clap::Parser;
 use std::path::PathBuf;
 use tracing::Level;
@@ -130,7 +130,7 @@ impl Cli {
     pub fn parse_with_lenv() -> Self {
         // Auto-load lenv file first (before clap parses env vars)
         // This ensures lenv values are available as env vars for clap
-        let _ = auto_load_lenv();
+        auto_load_lenv();
 
         // Parse CLI with clap (will also use env vars)
         Self::parse()
@@ -305,7 +305,7 @@ impl RuntimeConfig {
     #[allow(clippy::match_same_arms)]
     pub fn from_env() -> Self {
         // Auto-load lenv
-        let _ = auto_load_lenv();
+        auto_load_lenv();
 
         let log_level = match getenv("TRADER_BOT_LOG_LEVEL", "info")
             .to_lowercase()
