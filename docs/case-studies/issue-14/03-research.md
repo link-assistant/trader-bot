@@ -69,8 +69,10 @@ fetched source or explicitly marked as general ecosystem knowledge).
   break.
 - **Read endpoints (no auth):** `GET /v0/markets`, `GET /v0/market/[id]`,
   `GET /v0/search-markets`, `GET /v0/market/[id]/prob`, and crucially
-  `GET /v0/market-probs?ids=…` — **batch probabilities for up to 100 markets in
-  one request** (1 s cache). Great for polling many ranges cheaply.
+  `GET /v0/market-probs?ids[]=…` — **batch probabilities for up to 100 markets in
+  one request** (1 s cache). Great for polling many ranges cheaply. The ids must
+  be repeated `ids[]` parameters (verified live: a bare `ids` scalar — even a
+  single id — is rejected with HTTP 400).
 - **Market model:** `probability` (0–1), `closeTime`/`createdTime` (Unix ms),
   `outcomeType` incl. `BINARY`, `MULTIPLE_CHOICE`, `NUMERIC`/`PSEUDO_NUMERIC`
   (with `min`, `max`, `isLogScale` — numeric markets literally encode a price

@@ -40,8 +40,9 @@ bump: minor
     from a fixed reference time (deterministic, equality-tested against the
     committed file); the server also serves it at `/data/overview.json`
   - CI: module-aware JS syntax check in the lint job and a `browser-smoke` job
-    (headless Chrome via puppeteer-core) asserting the chart canvas renders
-    with no console errors, against both the live server and the static demo
+    (headless Chrome via puppeteer-core) asserting the chart canvas renders,
+    no console errors occur, and the latest price point is inside the chart's
+    visible range, against both the live server and the static demo
 - Case study documentation for issue #14 in `docs/case-studies/issue-14/`
 
 ### Changed

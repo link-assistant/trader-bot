@@ -116,8 +116,21 @@ try {
     await page.waitForSelector('.demo-badge', { timeout: 15_000 });
   }
 
-  // Give the chart a moment to finish drawing series (fitContent settles
-  // asynchronously after the first layout) before snapshotting.
+  // Wait until the chart actually has rendered price data (the first overview
+  // fetch can take a while on slow runners — a fixed sleep would be a false
+  // failure), then give fitContent() a moment to settle (it applies
+  // asynchronously after the first layout). A timeout here is not fatal on
+  // its own: the checks below report the specific failure (missing hook vs.
+  // no rendered points) instead of a generic timeout error.
+  await page
+    .waitForFunction(
+      () => {
+        const debug = window.__monitorDebug;
+        return Boolean(debug) && debug.pricePointCount() > 0;
+      },
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 1_500));
 
   // Blocker regression guard: the latest price must be inside the viewport.

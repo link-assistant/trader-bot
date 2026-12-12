@@ -228,8 +228,8 @@ class ExchangeStream {
     };
   }
 
-  /// Throttles price updates to at most one React state flush per
-  /// FLUSH_INTERVAL_MS (trailing edge included).
+  // Throttles price updates to at most one React state flush per
+  // FLUSH_INTERVAL_MS (trailing edge included).
   offerPrice(price) {
     const now = Date.now();
     const elapsed = now - this.lastFlushAt;
@@ -358,7 +358,7 @@ function statusCell(state) {
   return html`<td class="warn" title=${state.message ?? ''}>error</td>`;
 }
 
-/// Live exchange price panel: direct WebSocket feeds, no API keys.
+// Live exchange price panel: direct WebSocket feeds, no API keys.
 export function StreamsPanel({ symbol }) {
   const [states, setStates] = useState({});
 

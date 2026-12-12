@@ -6,10 +6,11 @@
 //! - `GET /markets?limit=N` — recently updated markets (used for `ping`)
 //! - `GET /slug/{slug}` — a single market by slug
 //! - `GET /search-markets?term=&limit=` — free-text market search
-//! - `GET /market-probs?ids=a&ids=b` — batch probabilities (max 100 ids).
-//!   The ids must be repeated as separate query parameters; a comma-joined
-//!   list is rejected with HTTP 400 ("Expected array, received string").
-//!   The response maps each id to `{"prob": 0.28}`.
+//! - `GET /market-probs?ids[]=a&ids[]=b` — batch probabilities (max 100 ids).
+//!   The ids must be passed as repeated `ids[]` query parameters; a bare
+//!   `ids` scalar (even a single id) or a comma-joined list is rejected with
+//!   HTTP 400 ("Expected array, received string"). The response maps each id
+//!   to `{"prob": 0.28}`.
 //!
 //! Price/perpetual markets (`outcomeType: "PERP"`) expose an `oraclePrice`
 //! and long/short pools but no `probability`; for those we derive a bullish

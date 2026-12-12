@@ -158,9 +158,14 @@ jobs:
         run: node scripts/check-file-size.mjs
 
       - name: Check web frontend syntax
-        # app.js is an ES module (no build step), so it must be checked with
-        # module semantics — plain `node --check` would reject its imports.
-        run: node --input-type=module --check < web/app.js
+        # The web files are ES modules (no build step), so they must be
+        # checked with module semantics — plain `node --check` would reject
+        # their imports.
+        run: |
+          node --input-type=module --check < web/app.js
+          node --input-type=module --check < web/streams.js
+          node --input-type=module --check < web/cache.js
+          node --check scripts/browser-smoke.mjs
 
   # === TEST ===
   # Test runs independently of changelog check

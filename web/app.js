@@ -266,10 +266,11 @@ function computeGridStep(times, containerWidth) {
 /**
  * Buckets price history onto the shared time grid.
  *
- * Buckets are epoch-aligned (`floor(time / step) * step`) so they land on the
- * exact timestamps of the stripe columns; each bucket keeps the last price
- * seen in it (history is time-ordered). The raw latest point is kept at its
- * exact time so the line ends at the freshest price.
+ * `points` must be in chronological order (the caller sorts them). Buckets are
+ * epoch-aligned (`floor(time / step) * step`) so they land on the exact
+ * timestamps of the stripe columns; each bucket keeps the last price seen in
+ * it. The raw latest point is kept at its exact time so the line ends at the
+ * freshest price.
  */
 function bucketPoints(points, step) {
   if (points.length === 0) {
@@ -428,14 +429,19 @@ function createChartView(container) {
 
   return {
     update(data, symbol) {
-      // Exchange price history (raw, one point per recorded price).
+      // Exchange price history (raw, one point per recorded price). Sorted
+      // chronologically: lightweight-charts requires chronological data, and
+      // the server's history is appended in arrival order (a cached market
+      // batch could in principle carry an older timestamp than the previous
+      // refresh's live ticker).
       const history = (data.history && data.history[symbol]) || [];
       const rawPoints = history
         .map((point) => ({
           time: toTime(point.updated_at),
           value: money(point.last_price),
         }))
-        .filter((point) => point.value !== null && point.time !== null);
+        .filter((point) => point.value !== null && point.time !== null)
+        .sort((a, b) => a.time - b.time);
 
       // Prediction-market resolution horizon (R3): the stripes and the dashed
       // projection extend to the latest market close time.
