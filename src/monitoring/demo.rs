@@ -1,25 +1,29 @@
 //! Deterministic demo data for the monitoring web view.
 //!
-//! Generates a full 24-hour overview (exchange prices, prediction-market
-//! history, likelihood bands, and planned orders) from a seeded PRNG so the
-//! GitHub Pages demo can ship a static `web/data/overview.json` that exercises
-//! the exact same rendering path as the live API. The payload is built through
-//! [`MonitoringState`] and [`OverviewResponse::from_state`], guaranteeing the
-//! demo JSON always matches the live `/api/v1/overview` shape.
+//! Generates a full 24-hour overview (exchange prices, strike-based
+//! prediction-market history, likelihood bands, price-range distributions,
+//! wallet/positions/placed orders, and planned orders) from a seeded PRNG so
+//! the GitHub Pages demo can ship a static `web/data/overview.json` that
+//! exercises the exact same rendering path as the live API. The payload is
+//! built through [`MonitoringState`] and [`OverviewResponse::from_state`],
+//! guaranteeing the demo JSON always matches the live `/api/v1/overview`
+//! shape.
 
 use std::path::Path;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use crate::domain::{Money, PlannedOrder, PlannedOrders};
-use crate::prediction::{build_likelihood_bands, PredictionSnapshot};
+use crate::domain::{
+    Money, OrderDirection, OrderStatus, OrderType, PlannedOrder, PlannedOrders, Position, Wallet,
+};
+use crate::prediction::{build_likelihood_bands, build_range_distributions, PredictionSnapshot};
 
-use super::runner::{BAND_COUNT, BAND_SPREAD};
+use super::runner::{BAND_COUNT, BAND_SPREAD, RANGE_BUCKETS};
 use super::server::OverviewResponse;
-use super::state::{MonitoringState, PricePoint};
+use super::state::{MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot};
 
 /// Seed for the demo PRNG (fixed so generated data is reproducible).
 const DEMO_SEED: u32 = 0x7c3e_9a11;
@@ -30,20 +34,94 @@ const DEMO_POINTS: usize = 288;
 /// Minutes between demo price points (24h / 288 = 5 minutes).
 const DEMO_STEP_MINUTES: i64 = 5;
 
-/// Number of prediction snapshots per symbol (every 2 hours).
+/// Number of prediction snapshots per market (every 2 hours).
 const DEMO_SNAPSHOTS: usize = 13;
 
 /// Hours between prediction snapshots.
 const DEMO_SNAPSHOT_HOURS: i64 = 2;
 
+/// Days after the reference time the demo markets close (projection horizon).
+const DEMO_CLOSE_DAYS: i64 = 7;
+
 /// Demo symbols: (symbol, base price, volatility per step).
 const DEMO_SYMBOLS: [(&str, f64, f64); 2] =
     [("BTC-USD", 50_000.0, 0.004), ("ETH-USD", 3_000.0, 0.006)];
 
-/// Demo prediction markets: (slug, market id, symbol, starting probability).
-const DEMO_MARKETS: [(&str, &str, &str, f64); 2] = [
-    ("demo-btc-above-50k", "demo-btc", "BTC-USD", 0.62),
-    ("demo-eth-above-3k", "demo-eth", "ETH-USD", 0.45),
+/// A demo prediction market: a strike-based "will the price be above $X?"
+/// question, so the snapshot probability reads as `P(price > strike)`.
+#[derive(Debug, Clone, Copy)]
+struct DemoMarket {
+    /// URL-friendly market slug.
+    slug: &'static str,
+    /// Provider-specific market id.
+    market_id: &'static str,
+    /// Symbol the market is tracked against.
+    symbol: &'static str,
+    /// Strike price the market resolves on.
+    strike: f64,
+    /// Starting probability, random-walked per snapshot.
+    start_probability: f64,
+}
+
+/// Demo markets: four BTC strikes and four ETH strikes, so the derived
+/// price-likelihood distribution spans the whole range (review item 7).
+const DEMO_MARKETS: [DemoMarket; 8] = [
+    DemoMarket {
+        slug: "demo-btc-above-47k",
+        market_id: "demo-btc-47k",
+        symbol: "BTC-USD",
+        strike: 47_000.0,
+        start_probability: 0.80,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-50k",
+        market_id: "demo-btc-50k",
+        symbol: "BTC-USD",
+        strike: 50_000.0,
+        start_probability: 0.62,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-53k",
+        market_id: "demo-btc-53k",
+        symbol: "BTC-USD",
+        strike: 53_000.0,
+        start_probability: 0.35,
+    },
+    DemoMarket {
+        slug: "demo-btc-above-56k",
+        market_id: "demo-btc-56k",
+        symbol: "BTC-USD",
+        strike: 56_000.0,
+        start_probability: 0.12,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-2700",
+        market_id: "demo-eth-2700",
+        symbol: "ETH-USD",
+        strike: 2_700.0,
+        start_probability: 0.75,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-3000",
+        market_id: "demo-eth-3000",
+        symbol: "ETH-USD",
+        strike: 3_000.0,
+        start_probability: 0.45,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-3300",
+        market_id: "demo-eth-3300",
+        symbol: "ETH-USD",
+        strike: 3_300.0,
+        start_probability: 0.25,
+    },
+    DemoMarket {
+        slug: "demo-eth-above-3600",
+        market_id: "demo-eth-3600",
+        symbol: "ETH-USD",
+        strike: 3_600.0,
+        start_probability: 0.10,
+    },
 ];
 
 /// Account the demo planned orders belong to.
@@ -58,6 +136,16 @@ pub enum DemoExportError {
     /// The demo overview could not be written to the target path.
     #[error("failed to write demo overview: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Fixed reference time for `--monitor-export`.
+///
+/// The demo payload is generated against this timestamp so the committed
+/// `web/data/overview.json` is byte-for-byte reproducible; a test asserts the
+/// committed file matches the regenerated output.
+#[must_use]
+pub fn export_reference_time() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap()
 }
 
 /// Deterministic xorshift32 PRNG for reproducible demo data.
@@ -130,21 +218,18 @@ fn generate_price_series(
     points
 }
 
-/// Generates deterministic prediction snapshots for one market.
+/// Generates deterministic prediction snapshots for one strike-based market.
 ///
-/// The oracle price tracks the price series at each snapshot time so the
-/// derived likelihood bands spread across the range instead of collapsing
-/// into a single column.
+/// The strike is fixed; the probability random-walks around its starting
+/// value. `close_time` is the projection horizon (R3) for the dashed
+/// trend-line continuation.
 fn generate_snapshots(
-    market: (&str, &str, &str, f64),
-    base: f64,
-    points: &[PricePoint],
+    market: &DemoMarket,
     rng: &mut DemoRng,
     reference_time: DateTime<Utc>,
 ) -> Vec<PredictionSnapshot> {
-    let (slug, market_id, symbol, start_probability) = market;
     let start = reference_time - Duration::hours(24);
-    let mut probability = start_probability;
+    let mut probability = market.start_probability;
     let mut volume = 400.0;
     let mut snapshots = Vec::with_capacity(DEMO_SNAPSHOTS);
 
@@ -153,14 +238,15 @@ fn generate_snapshots(
         probability = probability.clamp(0.05, 0.95);
         volume += rng.next_f64().mul_add(10.0, 25.0);
         let captured_at = start + Duration::hours(DEMO_SNAPSHOT_HOURS * index as i64);
-        let oracle = demo_money(price_near(points, captured_at).unwrap_or(base), "USD");
         snapshots.push(PredictionSnapshot {
-            market_id: market_id.to_string(),
-            slug: slug.to_string(),
-            symbol: symbol.to_string(),
+            market_id: market.market_id.to_string(),
+            slug: market.slug.to_string(),
+            symbol: market.symbol.to_string(),
             probability,
-            oracle_price: Some(oracle),
+            strike: Some(Decimal::from_f64_retain(market.strike).unwrap_or_default()),
+            oracle_price: None,
             volume,
+            close_time: Some(reference_time + Duration::days(DEMO_CLOSE_DAYS)),
             captured_at,
         });
     }
@@ -222,11 +308,101 @@ fn demo_orders(latest: &[PricePoint]) -> PlannedOrders {
     orders
 }
 
+/// Builds the demo wallet (R6) from the latest prices.
+fn demo_wallet(latest: &[PricePoint]) -> Wallet {
+    let mut wallet = Wallet::with_cash("USD", Money::new(dec!(60_000), "USD"));
+
+    // One position per demo symbol, held at a believable average cost.
+    let holdings: [(&str, Decimal, f64); 2] = [
+        ("BTC-USD", dec!(1.5), 48_500.0),
+        ("ETH-USD", dec!(20), 2_950.0),
+    ];
+    for (symbol, quantity, average_cost) in holdings {
+        let price = latest
+            .iter()
+            .find(|point| point.symbol == symbol)
+            .map_or_else(|| demo_money(0.0, "USD"), |point| point.last_price.clone());
+        let position = Position::builder(symbol, "SIMULATED")
+            .quantity(quantity)
+            .lot_size(1)
+            .current_price(price)
+            .average_cost(demo_money(average_cost, "USD"))
+            .build();
+        wallet.add_position(position);
+    }
+
+    wallet
+}
+
+/// Builds the demo position snapshots (R6) from a wallet.
+fn demo_positions(wallet: &Wallet, updated_at: DateTime<Utc>) -> Vec<PositionSnapshot> {
+    wallet
+        .positions()
+        .iter()
+        .map(|position| PositionSnapshot::from_position(position, updated_at))
+        .collect()
+}
+
+/// Builds the demo placed-order history (R6): one filled buy, one partially
+/// filled sell and one submitted buy, with deterministic timestamps.
+fn demo_trades(latest: &[PricePoint], updated_at: DateTime<Utc>) -> Vec<OrderSnapshot> {
+    let fill_price = |symbol: &str| {
+        latest
+            .iter()
+            .find(|point| point.symbol == symbol)
+            .and_then(|point| point.last_price.amount().to_f64())
+    };
+
+    vec![
+        OrderSnapshot {
+            id: "demo-order-1".to_string(),
+            symbol: "BTC-USD".to_string(),
+            exchange: "SIMULATED".to_string(),
+            direction: OrderDirection::Buy,
+            order_type: OrderType::Market,
+            quantity_lots: 1,
+            filled_lots: 1,
+            status: OrderStatus::Filled,
+            average_fill_price: fill_price("BTC-USD"),
+            created_at: updated_at - Duration::minutes(30),
+            updated_at: updated_at - Duration::minutes(28),
+        },
+        OrderSnapshot {
+            id: "demo-order-2".to_string(),
+            symbol: "ETH-USD".to_string(),
+            exchange: "SIMULATED".to_string(),
+            direction: OrderDirection::Sell,
+            order_type: OrderType::Limit,
+            quantity_lots: 2,
+            filled_lots: 1,
+            status: OrderStatus::PartiallyFilled,
+            average_fill_price: fill_price("ETH-USD"),
+            created_at: updated_at - Duration::minutes(15),
+            updated_at: updated_at - Duration::minutes(5),
+        },
+        OrderSnapshot {
+            id: "demo-order-3".to_string(),
+            symbol: "BTC-USD".to_string(),
+            exchange: "SIMULATED".to_string(),
+            direction: OrderDirection::Buy,
+            order_type: OrderType::Market,
+            quantity_lots: 1,
+            filled_lots: 0,
+            status: OrderStatus::Submitted,
+            average_fill_price: None,
+            created_at: updated_at - Duration::minutes(2),
+            updated_at: updated_at - Duration::minutes(2),
+        },
+    ]
+}
+
 /// Builds a fully populated [`MonitoringState`] with deterministic demo data.
 ///
 /// The data covers the 24 hours ending at `reference_time`: 5-minute price
-/// points, 2-hour prediction snapshots, likelihood bands derived from the
-/// snapshots, and two planned rebalancing orders.
+/// points, 2-hour strike-based prediction snapshots (four markets per
+/// symbol), likelihood bands derived from the snapshots, price-range
+/// distributions (R4), and the bot-monitoring view (R6): wallet, positions,
+/// placed orders, plus two planned rebalancing orders.
 pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringState {
     let state = MonitoringState::new();
     let mut rng = DemoRng::new(DEMO_SEED);
@@ -241,32 +417,49 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
         series.push((symbol.to_string(), points));
     }
 
-    // Prediction snapshots and the band columns derived from them.
-    for &(slug, market_id, symbol, start_probability) in &DEMO_MARKETS {
-        let base = DEMO_SYMBOLS
-            .iter()
-            .find(|&&(name, _, _)| name == symbol)
-            .map_or(0.0, |&(_, base, _)| base);
+    // Strike-based prediction snapshots per symbol, the stripe columns derived
+    // from them, and the R4 price-range distributions.
+    for &(symbol, base, _) in &DEMO_SYMBOLS {
         let points: &[PricePoint] = series
             .iter()
-            .find(|(name, _)| name.as_str() == symbol)
+            .find(|(name, _)| name == symbol)
             .map_or(&[], |(_, points)| points.as_slice());
-        let snapshots = generate_snapshots(
-            (slug, market_id, symbol, start_probability),
-            base,
-            points,
-            &mut rng,
-            reference_time,
-        );
 
-        for (index, snapshot) in snapshots.iter().enumerate() {
+        let mut snapshots: Vec<PredictionSnapshot> = Vec::new();
+        for market in DEMO_MARKETS
+            .iter()
+            .filter(|candidate| candidate.symbol == symbol)
+        {
+            snapshots.extend(generate_snapshots(market, &mut rng, reference_time));
+        }
+        // Interleave markets by capture time so the history reads chronologically.
+        snapshots.sort_by_key(|snapshot| snapshot.captured_at);
+
+        for snapshot in &snapshots {
             state.push_prediction(snapshot.clone()).await;
-            let visible: &[PredictionSnapshot] = &snapshots[..=index];
-            let center = price_near(points, snapshot.captured_at).unwrap_or(base);
-            let bands = build_likelihood_bands(visible, center, BAND_SPREAD, BAND_COUNT);
-            state
-                .record_bands_at(symbol, bands, snapshot.captured_at)
-                .await;
+        }
+
+        // One stripe column per distinct capture cutoff.
+        let mut cutoffs: Vec<DateTime<Utc>> = snapshots
+            .iter()
+            .map(|snapshot| snapshot.captured_at)
+            .collect();
+        cutoffs.sort();
+        cutoffs.dedup();
+        for cutoff in cutoffs {
+            let visible: Vec<PredictionSnapshot> = snapshots
+                .iter()
+                .filter(|snapshot| snapshot.captured_at <= cutoff)
+                .cloned()
+                .collect();
+            let center = price_near(points, cutoff).unwrap_or(base);
+            let bands = build_likelihood_bands(&visible, center, BAND_SPREAD, BAND_COUNT);
+            state.record_bands_at(symbol, bands, cutoff).await;
+        }
+
+        // R4: price-range distribution from every snapshot.
+        for distribution in build_range_distributions(&snapshots, RANGE_BUCKETS) {
+            state.record_range(distribution).await;
         }
     }
 
@@ -276,6 +469,16 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
         .filter_map(|(_, points)| points.last().cloned())
         .collect();
     state.set_orders(demo_orders(&latest)).await;
+
+    // Bot-monitoring view (R6): wallet, positions and placed orders.
+    let wallet = demo_wallet(&latest);
+    let positions = demo_positions(&wallet, reference_time);
+    state
+        .set_wallet(WalletSnapshot::from_wallet(&wallet, reference_time))
+        .await;
+    state.set_positions(positions).await;
+    state.set_trades(demo_trades(&latest, reference_time)).await;
+
     state.touch_at(reference_time).await;
     state
 }
@@ -309,9 +512,7 @@ mod tests {
 
     /// Fixed reference time so tests are fully deterministic.
     fn reference() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap()
+        export_reference_time()
     }
 
     #[test]
@@ -340,26 +541,47 @@ mod tests {
         assert_eq!(history["BTC-USD"].len(), DEMO_POINTS);
         assert_eq!(history["ETH-USD"].len(), DEMO_POINTS);
 
+        // Four strike-based markets per symbol.
         let predictions = state.predictions().await;
-        assert_eq!(predictions["BTC-USD"].len(), DEMO_SNAPSHOTS);
+        assert_eq!(predictions["BTC-USD"].len(), 4 * DEMO_SNAPSHOTS);
+        assert_eq!(predictions["ETH-USD"].len(), 4 * DEMO_SNAPSHOTS);
         for snapshots in predictions.values() {
             for snapshot in snapshots {
                 assert!(snapshot.probability >= 0.0 && snapshot.probability <= 1.0);
+                assert!(snapshot.strike.is_some());
+                assert!(snapshot.close_time.is_some());
             }
         }
 
         let bands = state.bands().await;
         let latest = &bands["BTC-USD"];
-        assert_ne!(latest.len(), 0);
-        let samples: u32 = latest.iter().map(|band| band.samples).sum();
-        assert_eq!(samples, u32::try_from(DEMO_SNAPSHOTS).unwrap_or(0));
+        // Stripes tile the whole range, not just the strike columns.
+        assert!(latest.len() >= 4);
         for band in latest {
             assert!(band.low < band.high);
-            assert!(band.probability >= 0.0 && band.probability <= 1.0);
+            assert!(band.probability > 0.0 && band.probability <= 1.0);
         }
 
         let band_history = state.band_history().await;
         assert_eq!(band_history["BTC-USD"].len(), DEMO_SNAPSHOTS);
+
+        // R4: price-range distributions carry the full likelihood mass.
+        let ranges = state.ranges().await;
+        for symbol in ["BTC-USD", "ETH-USD"] {
+            let distribution = &ranges[symbol];
+            assert_ne!(distribution.buckets.len(), 0);
+            let total: f64 = distribution.buckets.iter().map(|b| b.probability).sum();
+            assert!(
+                (total - 1.0).abs() < 1e-6,
+                "range mass must sum to 1, got {total}"
+            );
+        }
+
+        // R6: bot-monitoring view.
+        let wallet = state.wallet().await.unwrap();
+        assert_eq!(wallet.position_count, 2);
+        assert_eq!(state.positions().await.len(), 2);
+        assert_eq!(state.trades().await.len(), 3);
 
         let orders = state.orders().await;
         assert_eq!(orders.total_count(), 2);
@@ -382,7 +604,11 @@ mod tests {
         assert!(json["predictions"]["ETH-USD"].is_array());
         assert!(json["bands"]["BTC-USD"].is_array());
         assert!(json["band_history"]["BTC-USD"].is_array());
+        assert!(json["ranges"]["BTC-USD"].is_object());
         assert!(json["orders"]["orders"]["monitor_account"].is_array());
+        assert!(json["wallet"].is_object());
+        assert!(json["positions"].is_array());
+        assert!(json["trades"].is_array());
         assert!(json["updated_at"].is_string());
     }
 
@@ -396,5 +622,20 @@ mod tests {
         assert!(parsed["prices"].is_array());
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_demo_file_matches_generator() {
+        let committed = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/web/data/overview.json"
+        ))
+        .unwrap();
+        let regenerated =
+            serde_json::to_string(&generate_demo_overview(export_reference_time()).await).unwrap();
+        assert_eq!(
+            committed, regenerated,
+            "web/data/overview.json is stale — regenerate it with `--monitor-export web/data/overview.json`"
+        );
     }
 }

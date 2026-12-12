@@ -89,6 +89,29 @@ pub struct Cli {
     #[arg(long, env = "TRADER_BOT_MONITOR_INTERVAL")]
     pub monitor_interval: Option<u64>,
 
+    /// Prediction venue for the monitoring web view: "simulated" or "manifold".
+    #[arg(long, default_value = "simulated", env = "TRADER_BOT_MONITOR_VENUE")]
+    pub monitor_venue: String,
+
+    /// Prediction market to monitor: a slug, optionally with an explicit
+    /// symbol (`slug=SYMBOL`, e.g. `bitcoin-price=BTC-USD`). Repeatable, or
+    /// comma-separated via TRADER_BOT_MONITOR_MARKET.
+    #[arg(
+        long,
+        value_name = "SLUG[=SYMBOL]",
+        env = "TRADER_BOT_MONITOR_MARKET",
+        value_delimiter = ','
+    )]
+    pub monitor_market: Vec<String>,
+
+    /// Enable CORS for the monitoring API (off by default).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR_CORS")]
+    pub monitor_cors: bool,
+
+    /// Use live Binance prices in the monitoring view (R5).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR_LIVE_PRICES")]
+    pub monitor_live_prices: bool,
+
     /// Write a deterministic demo overview JSON to the given path and exit.
     ///
     /// Used to (re)generate `web/data/overview.json`, the static payload
@@ -231,6 +254,14 @@ pub struct RuntimeConfig {
     pub monitor_port: u16,
     /// Refresh interval in seconds for the monitoring loop.
     pub monitor_interval: Option<u64>,
+    /// Prediction venue for the monitoring web view ("simulated" or "manifold").
+    pub monitor_venue: String,
+    /// Prediction markets to monitor (slugs, optionally `=SYMBOL`).
+    pub monitor_market: Vec<String>,
+    /// CORS enabled for the monitoring API.
+    pub monitor_cors: bool,
+    /// Live Binance prices enabled for the monitoring view.
+    pub monitor_live_prices: bool,
     /// Path to write the demo overview JSON to (GitHub Pages demo data).
     pub monitor_export: Option<PathBuf>,
     /// Application config from file.
@@ -258,6 +289,10 @@ impl RuntimeConfig {
             monitor_bind: cli.monitor_bind,
             monitor_port: cli.monitor_port,
             monitor_interval: cli.monitor_interval,
+            monitor_venue: cli.monitor_venue,
+            monitor_market: cli.monitor_market,
+            monitor_cors: cli.monitor_cors,
+            monitor_live_prices: cli.monitor_live_prices,
             monitor_export: cli.monitor_export,
             app_config,
         }
@@ -325,6 +360,21 @@ impl RuntimeConfig {
                     None
                 }
             },
+            monitor_venue: getenv("TRADER_BOT_MONITOR_VENUE", "simulated"),
+            monitor_market: {
+                let raw = getenv("TRADER_BOT_MONITOR_MARKET", "");
+                if raw.is_empty() {
+                    Vec::new()
+                } else {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }
+            },
+            monitor_cors: getenv_bool("TRADER_BOT_MONITOR_CORS", false),
+            monitor_live_prices: getenv_bool("TRADER_BOT_MONITOR_LIVE_PRICES", false),
             monitor_export: std::env::var("TRADER_BOT_MONITOR_EXPORT")
                 .ok()
                 .map(PathBuf::from),

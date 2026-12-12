@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 
 use super::{ExchangeInfo, ExchangeResult, Instrument, MarketData, OrderBook};
-use crate::domain::{Order, OrderDirection, Wallet};
+use crate::domain::{Money, Order, OrderDirection, Wallet};
 
 /// Trait for exchange/broker API providers.
 ///
@@ -26,6 +26,33 @@ pub trait ExchangeProvider: Send + Sync {
 
     /// Tests the connection and authentication.
     async fn ping(&self) -> ExchangeResult<()>;
+
+    /// Advances the exchange's internal state by one step.
+    ///
+    /// Simulated exchanges use this to advance their price models so the
+    /// monitoring view shows moving prices between refreshes; live providers
+    /// keep the default no-op.
+    async fn advance(&self) -> ExchangeResult<()> {
+        Ok(())
+    }
+
+    /// Overrides the tracked price for `symbol` with external market data.
+    ///
+    /// Simulated exchanges apply the override so the bot trades on live
+    /// prices; live providers keep the default no-op.
+    async fn override_price(&self, symbol: &str, price: Money) -> ExchangeResult<()> {
+        let _ = (symbol, price);
+        Ok(())
+    }
+
+    /// Returns all orders for an account (any status), newest first.
+    ///
+    /// Used by the bot-monitoring view (R6) to show placed orders, their
+    /// status, and fills. Providers without order history keep the no-op.
+    async fn get_orders(&self, account_id: &str) -> ExchangeResult<Vec<Order>> {
+        let _ = account_id;
+        Ok(Vec::new())
+    }
 
     /// Gets account information and current positions (wallet).
     async fn get_wallet(&self, account_id: &str) -> ExchangeResult<Wallet>;

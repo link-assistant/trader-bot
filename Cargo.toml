@@ -9,7 +9,7 @@ keywords = ["trading", "portfolio", "balancer", "scalping", "crypto"]
 categories = ["finance", "command-line-utilities"]
 repository = "https://github.com/link-assistant/trader-bot"
 documentation = "https://github.com/link-assistant/trader-bot"
-rust-version = "1.70"
+rust-version = "1.85"
 
 [lib]
 name = "trader_bot"
@@ -34,7 +34,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 clap = { version = "4.4", features = ["derive", "env"] }
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

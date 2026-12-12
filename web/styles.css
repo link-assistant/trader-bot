@@ -82,12 +82,124 @@ header h1 {
   color: #ffffff;
 }
 
+.legend {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.legend .swatch {
+  display: inline-block;
+  width: 14px;
+  height: 4px;
+  border-radius: 2px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.legend .swatch.price {
+  background: #ffb74d;
+}
+
+.legend .swatch.stripe {
+  background: rgba(41, 98, 255, 0.6);
+}
+
+.legend .swatch.projection {
+  background: repeating-linear-gradient(
+    90deg,
+    #8ab4ff 0 4px,
+    transparent 4px 8px
+  );
+}
+
+.legend .swatch.percentile {
+  background: repeating-linear-gradient(
+    90deg,
+    #ab47bc 0 4px,
+    transparent 4px 8px
+  );
+}
+
+.legend .swatch.high {
+  background: repeating-linear-gradient(
+    90deg,
+    #26a69a 0 2px,
+    transparent 2px 5px
+  );
+}
+
 .chart {
   height: 55vh;
   min-height: 320px;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
+}
+
+.panel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.panel-grid .panel {
+  margin-top: 16px;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.stats div {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.stats dt {
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.stats dd {
+  margin: 4px 0 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.status-pill {
+  display: inline-block;
+  background: rgba(139, 150, 165, 0.15);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 0.75rem;
+}
+
+.gain {
+  color: #26a69a;
+}
+
+.loss {
+  color: #ef5350;
+}
+
+.ok {
+  color: #26a69a;
+}
+
+.warn {
+  color: #ffb74d;
 }
 
 .panel {

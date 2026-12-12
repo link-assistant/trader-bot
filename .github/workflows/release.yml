@@ -157,6 +157,11 @@ jobs:
       - name: Check file size limit
         run: node scripts/check-file-size.mjs
 
+      - name: Check web frontend syntax
+        # app.js is an ES module (no build step), so it must be checked with
+        # module semantics — plain `node --check` would reject its imports.
+        run: node --input-type=module --check < web/app.js
+
   # === TEST ===
   # Test runs independently of changelog check
   test:
@@ -191,6 +196,114 @@ jobs:
 
       - name: Run doc tests
         run: cargo test --doc --verbose
+
+  # === BROWSER SMOKE ===
+  # Loads the monitoring web view in headless Chrome (preinstalled on
+  # ubuntu-latest runners) and asserts the chart canvas renders and no
+  # console errors occur — guards the blank-page regression from review.
+  # Runs twice: against the live Rust server, and against the static demo
+  # payload served from web/ (the GitHub Pages scenario).
+  browser-smoke:
+    name: Browser Smoke Test
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: |
+      always() && !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        needs.detect-changes.outputs.rs-changed == 'true' ||
+        needs.detect-changes.outputs.mjs-changed == 'true' ||
+        needs.detect-changes.outputs.workflow-changed == 'true'
+      )
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-smoke-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build
+        run: cargo build
+
+      - name: Install smoke test dependencies
+        run: npm install --no-save --no-audit --no-fund puppeteer-core
+
+      - name: Smoke live monitoring server
+        run: |
+          ./target/debug/trader-bot --monitor --monitor-bind 127.0.0.1 --monitor-port 8788 --monitor-interval 2 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8788/api/v1/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          node scripts/browser-smoke.mjs http://127.0.0.1:8788/
+
+      - name: Smoke static demo payload
+        run: |
+          python3 -m http.server 8789 --bind 127.0.0.1 --directory web &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8789/ > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          node scripts/browser-smoke.mjs http://127.0.0.1:8789/ --demo
+
+  # === MSRV ===
+  # Verifies the declared MSRV (Cargo.toml `rust-version`) actually builds
+  # with `--locked`, so the declaration cannot silently drift from the
+  # dependency tree again.
+  msrv:
+    name: MSRV Check (1.85)
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: |
+      always() && !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        needs.detect-changes.outputs.rs-changed == 'true' ||
+        needs.detect-changes.outputs.toml-changed == 'true'
+      )
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (MSRV)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check MSRV
+        run: cargo check --locked
 
   # === BUILD ===
   # Build package - only runs if lint and test pass

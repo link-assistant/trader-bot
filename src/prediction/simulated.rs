@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use tokio::sync::RwLock;
 
@@ -16,13 +17,22 @@ use super::{
     PredictionResult,
 };
 
+/// Probability jitter amplitude applied by [`PredictionMarketProvider::advance`].
+const JITTER_AMPLITUDE: f64 = 0.03;
+
+/// `(u64::MAX >> 11)` as an exactly-representable f64 (2^53 − 1), used as the
+/// jitter unit denominator so the u64 → f64 conversion stays lossless.
+const JITTER_UNIT_SCALE: f64 = 9_007_199_254_740_991.0;
+
 /// One simulated market.
 #[derive(Debug, Clone)]
 struct SimulatedMarket {
     question: String,
     probability: f64,
+    strike: Option<Decimal>,
     oracle_price: Option<Decimal>,
     volume: f64,
+    close_time: Option<DateTime<Utc>>,
 }
 
 /// In-memory prediction provider with mutable state.
@@ -30,6 +40,8 @@ struct SimulatedMarket {
 pub struct SimulatedPredictionProvider {
     info: PredictionMarketInfo,
     markets: Arc<RwLock<HashMap<String, SimulatedMarket>>>,
+    /// Deterministic jitter state (xorshift64*).
+    jitter_state: Arc<RwLock<u64>>,
 }
 
 impl SimulatedPredictionProvider {
@@ -43,6 +55,7 @@ impl SimulatedPredictionProvider {
                 "https://localhost/",
             ),
             markets: Arc::new(RwLock::new(HashMap::new())),
+            jitter_state: Arc::new(RwLock::new(0x2545_F491_4F46_6DD5)),
         }
     }
 
@@ -55,12 +68,41 @@ impl SimulatedPredictionProvider {
         oracle_price: Option<Decimal>,
         volume: f64,
     ) {
+        self.add_range_market(
+            slug,
+            question,
+            probability,
+            None,
+            None,
+            oracle_price,
+            volume,
+        )
+        .await;
+    }
+
+    /// Adds a price-level market: `probability` is read as `P(price > strike)`.
+    ///
+    /// `strike` is the price threshold the market resolves on; `close_time` is
+    /// the resolution horizon used for dashed trend projections (R3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_range_market(
+        &self,
+        slug: impl Into<String>,
+        question: impl Into<String>,
+        probability: f64,
+        strike: Option<Decimal>,
+        close_time: Option<DateTime<Utc>>,
+        oracle_price: Option<Decimal>,
+        volume: f64,
+    ) {
         let slug = slug.into();
         let market = SimulatedMarket {
             question: question.into(),
             probability: probability.clamp(0.0, 1.0),
+            strike,
             oracle_price,
             volume,
+            close_time,
         };
         self.markets.write().await.insert(slug, market);
     }
@@ -85,6 +127,40 @@ impl SimulatedPredictionProvider {
             return true;
         }
         false
+    }
+
+    /// Nudges every market probability by a deterministic pseudo-random
+    /// amount in `±amplitude`, keeping each probability inside `0.05..=0.95`.
+    ///
+    /// Used by the live monitoring loop so simulated stripes actually move
+    /// between refreshes. The generator is seeded, so sequences are
+    /// reproducible across runs with the same call order.
+    pub async fn jitter_probabilities(&self, amplitude: f64) {
+        let amplitude = amplitude.clamp(0.0, 0.5);
+        let mut markets = self.markets.write().await;
+        if markets.is_empty() {
+            return;
+        }
+        let mut state = self.jitter_state.write().await;
+        // Iterate in sorted slug order so the jitter sequence is independent
+        // of HashMap iteration order (deterministic across processes).
+        let mut slugs: Vec<String> = markets.keys().cloned().collect();
+        slugs.sort();
+        for slug in slugs {
+            let Some(market) = markets.get_mut(&slug) else {
+                continue;
+            };
+            // xorshift64* step. The >> 11 shift keeps the value within 53
+            // bits, so the u64 → f64 cast is lossless (f64 mantissa is 52
+            // bits) even though clippy cannot prove it.
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state.wrapping_mul(0x2545_F491_4F46_6DD5) >> 11) as f64 / JITTER_UNIT_SCALE;
+            let delta = unit.mul_add(2.0 * amplitude, -amplitude);
+            market.probability = (market.probability + delta).clamp(0.05, 0.95);
+        }
     }
 
     /// Returns the number of registered markets.
@@ -114,6 +190,11 @@ impl PredictionMarketProvider for SimulatedPredictionProvider {
         Ok(())
     }
 
+    async fn advance(&self) -> PredictionResult<()> {
+        self.jitter_probabilities(JITTER_AMPLITUDE).await;
+        Ok(())
+    }
+
     async fn get_market(&self, slug: &str) -> PredictionResult<PredictionMarket> {
         let markets = self.markets.read().await;
         let market = markets
@@ -126,10 +207,11 @@ impl PredictionMarketProvider for SimulatedPredictionProvider {
             description: None,
             outcome: None,
             probability: market.probability,
+            strike: market.strike,
             volume: market.volume,
             liquidity: 0.0,
             created_time: chrono::Utc::now(),
-            close_time: None,
+            close_time: market.close_time,
             is_resolved: false,
             oracle_price: market.oracle_price,
             oracle_currency: market.oracle_price.is_some().then_some("USD".to_string()),
@@ -256,5 +338,73 @@ mod tests {
         assert_eq!(snapshot.symbol, "TEST-USD");
         assert!((snapshot.probability - 0.7).abs() < f64::EPSILON);
         assert_eq!(snapshot.oracle_price.map(|m| m.amount()), Some(dec!(100)));
+    }
+
+    #[tokio::test]
+    async fn range_market_carries_strike_and_close_time() {
+        use chrono::TimeZone;
+        let provider = SimulatedPredictionProvider::new();
+        let close = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+        provider
+            .add_range_market(
+                "btc-above-100k",
+                "Will BTC be above $100k on Dec 31?",
+                0.62,
+                Some(dec!(100_000)),
+                Some(close),
+                None,
+                500.0,
+            )
+            .await;
+
+        let snapshot = provider
+            .snapshot("btc-above-100k", "BTC-USD")
+            .await
+            .unwrap();
+        assert_eq!(snapshot.strike, Some(dec!(100_000)));
+        assert_eq!(snapshot.close_time, Some(close));
+        assert!(snapshot.oracle_price.is_none());
+        // Strike-based snapshots feed the survival function directly.
+        assert_eq!(snapshot.strike_f64(), Some(100_000.0));
+    }
+
+    #[tokio::test]
+    async fn jitter_moves_probabilities_and_stays_in_range() {
+        let provider = SimulatedPredictionProvider::new();
+        provider.add_market("a", "Market A?", 0.5, None, 0.0).await;
+        provider.add_market("b", "Market B?", 0.9, None, 0.0).await;
+
+        for _ in 0..20 {
+            provider.jitter_probabilities(0.05).await;
+        }
+
+        let a = provider.get_market("a").await.unwrap();
+        let b = provider.get_market("b").await.unwrap();
+        assert!((0.05..=0.95).contains(&a.probability));
+        assert!((0.05..=0.95).contains(&b.probability));
+        // At least one market should have moved away from its starting value.
+        let moved = (a.probability - 0.5).abs() > f64::EPSILON
+            || (b.probability - 0.9).abs() > f64::EPSILON;
+        assert!(moved);
+    }
+
+    #[tokio::test]
+    async fn jitter_is_reproducible_for_same_call_sequence() {
+        async fn jitter_run() -> (f64, f64) {
+            let provider = SimulatedPredictionProvider::new();
+            provider.add_market("a", "Market A?", 0.5, None, 0.0).await;
+            provider.add_market("b", "Market B?", 0.9, None, 0.0).await;
+            for _ in 0..5 {
+                provider.jitter_probabilities(0.05).await;
+            }
+            (
+                provider.get_market("a").await.unwrap().probability,
+                provider.get_market("b").await.unwrap().probability,
+            )
+        }
+        let first = jitter_run().await;
+        let second = jitter_run().await;
+        assert!((first.0 - second.0).abs() < f64::EPSILON);
+        assert!((first.1 - second.1).abs() < f64::EPSILON);
     }
 }

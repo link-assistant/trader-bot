@@ -3,7 +3,7 @@
 A unified trading bot framework written in Rust with multi-exchange support, multiple trading strategies, and comprehensive testing.
 
 [![CI/CD Pipeline](https://github.com/link-assistant/trader-bot/workflows/CI%2FCD%20Pipeline/badge.svg)](https://github.com/link-assistant/trader-bot/actions)
-[![Rust Version](https://img.shields.io/badge/rust-1.70%2B-blue.svg)](https://www.rust-lang.org/)
+[![Rust Version](https://img.shields.io/badge/rust-1.85%2B-blue.svg)](https://www.rust-lang.org/)
 [![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](http://unlicense.org/)
 
 ## Quick Start
@@ -215,7 +215,80 @@ trader-bot
   --demo
     Run with simulated exchange
     default false
+
+  --monitor
+    Run the monitoring web view: exchange prices vs prediction markets
+    default false
+    env TRADER_BOT_MONITOR
+
+  --monitor-bind <address>
+    Address the monitoring web view binds to
+    default 127.0.0.1
+    env TRADER_BOT_MONITOR_BIND
+
+  --monitor-port <port>
+    Port the monitoring web view listens on
+    default 3000
+    env TRADER_BOT_MONITOR_PORT
+
+  --monitor-interval <seconds>
+    Refresh interval for the monitoring loop
+    env TRADER_BOT_MONITOR_INTERVAL
+
+  --monitor-venue <venue>
+    Prediction venue: "simulated" or "manifold"
+    default simulated
+    env TRADER_BOT_MONITOR_VENUE
+
+  --monitor-market <SLUG[=SYMBOL]>
+    Prediction market to monitor (repeatable or comma-separated);
+    symbol is inferred from the slug unless given explicitly
+    env TRADER_BOT_MONITOR_MARKET
+
+  --monitor-cors
+    Enable CORS for the monitoring API
+    default false
+    env TRADER_BOT_MONITOR_CORS
+
+  --monitor-live-prices
+    Use live Binance prices in the monitoring view
+    default false
+    env TRADER_BOT_MONITOR_LIVE_PRICES
+
+  --monitor-export <path>
+    Write a deterministic demo overview JSON to the given path and exit
+    (regenerates web/data/overview.json for the static demo)
+    env TRADER_BOT_MONITOR_EXPORT
 ```
+
+## Monitoring Web View
+
+`--monitor` starts a web view (React + Lightweight Charts, served by the bot
+itself — no build step) that compares exchange prices against prediction
+markets (issue #14):
+
+```sh
+# Simulated venues — fully offline, good for local development and CI
+trader-bot --monitor --monitor-interval 5
+
+# Live Manifold prediction markets (symbol inferred from the slug)
+trader-bot --monitor --monitor-venue manifold \
+  --monitor-market bitcoin-price-2026 --monitor-market ethereum-above-9000
+
+# Live Binance prices alongside simulated prediction markets
+trader-bot --monitor --monitor-live-prices
+```
+
+The view shows the price line, blue likelihood stripes whose opacity tracks
+the prediction-market probability, a dashed projection toward the most likely
+outcome spanning the markets' resolution horizon, p10/p90 price overlays
+derived from the prediction distribution, and panels for wallet, positions,
+order activity and feed health. A JSON API (`/api/v1/...`, including
+Prometheus-style `/api/v1/metrics` and `/api/v1/health`) backs the frontend.
+
+A static demo of the same view is deployed to GitHub Pages; when the live API
+is unreachable the frontend falls back to the committed demo payload
+(`web/data/overview.json`, regenerated deterministically via `--monitor-export`).
 
 ## Environment Variables
 

@@ -6,12 +6,19 @@
 //! - `GET /markets?limit=N` — recently updated markets (used for `ping`)
 //! - `GET /slug/{slug}` — a single market by slug
 //! - `GET /search-markets?term=&limit=` — free-text market search
-//! - `GET /market-probs?ids=a,b,c` — batch probabilities (max 100 ids)
+//! - `GET /market-probs?ids=a&ids=b` — batch probabilities (max 100 ids).
+//!   The ids must be repeated as separate query parameters; a comma-joined
+//!   list is rejected with HTTP 400 ("Expected array, received string").
+//!   The response maps each id to `{"prob": 0.28}`.
 //!
 //! Price/perpetual markets (`outcomeType: "PERP"`) expose an `oraclePrice`
 //! and long/short pools but no `probability`; for those we derive a bullish
 //! likelihood proxy from the pool ratio so the chart still has an opacity
 //! value to render.
+//!
+//! Binary price-level markets ("Will BTC be above $55k …?") carry no
+//! structured strike field, so [`parse_strike_from_question`] extracts the
+//! dollar threshold from the question text as a heuristic.
 
 use std::collections::HashMap;
 
@@ -59,6 +66,14 @@ struct ManifoldMarket {
     pool_short: Option<f64>,
     #[serde(default)]
     url: Option<String>,
+}
+
+/// One entry of the `market-probs` response: `{"prob": 0.28}`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifoldProb {
+    /// Quoted probability, absent for markets without one (e.g. perps).
+    prob: Option<f64>,
 }
 
 /// Provider for the Manifold prediction market (https://manifold.markets).
@@ -136,11 +151,53 @@ fn derive_probability(market: &ManifoldMarket) -> f64 {
     }
 }
 
+/// Extracts a dollar strike from a market question, e.g. "above $55k" or
+/// "close above $150,000 on December 31".
+///
+/// Supports comma-grouped digits and a trailing `k`/`K` multiplier. Returns
+/// the first plausible amount found; `None` when the question has no dollar
+/// figure.
+fn parse_strike_from_question(question: &str) -> Option<Decimal> {
+    let bytes = question.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let mut digits = String::new();
+        let mut cursor = index + 1;
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b',') {
+            if bytes[cursor] != b',' {
+                digits.push(bytes[cursor] as char);
+            }
+            cursor += 1;
+        }
+        if digits.is_empty() {
+            index = cursor;
+            continue;
+        }
+        let mut value = digits.parse::<Decimal>().ok();
+        if cursor < bytes.len() && (bytes[cursor] == b'k' || bytes[cursor] == b'K') {
+            value = value.and_then(|v| v.checked_mul(Decimal::from(1_000)));
+            cursor += 1;
+        }
+        if let Some(strike) = value {
+            if strike > Decimal::ZERO {
+                return Some(strike);
+            }
+        }
+        index = cursor;
+    }
+    None
+}
+
 /// Converts a raw Manifold market into the common [`PredictionMarket`] type.
 fn convert_market(market: ManifoldMarket, provider: &str) -> PredictionMarket {
     let probability = derive_probability(&market);
     let oracle_price = market.oracle_price.and_then(Decimal::from_f64_retain);
     let oracle_currency = market.oracle_price.is_some().then_some("USD".to_string());
+    let strike = parse_strike_from_question(&market.question);
     PredictionMarket {
         id: market.id,
         slug: market.slug,
@@ -148,6 +205,7 @@ fn convert_market(market: ManifoldMarket, provider: &str) -> PredictionMarket {
         description: description_text(market.description.as_ref()),
         outcome: market.outcome,
         probability,
+        strike,
         volume: market.volume.unwrap_or(0.0),
         liquidity: market.liquidity.unwrap_or(0.0),
         created_time: timestamp_to_datetime(market.created_time).unwrap_or_default(),
@@ -205,17 +263,17 @@ impl PredictionMarketProvider for ManifoldProvider {
         let mut result = HashMap::new();
         for chunk in market_ids.chunks(MAX_PROBS_BATCH) {
             let url = format!("{}/market-probs", self.base_url);
-            let ids = chunk.join(",");
-            let response = self
-                .client
-                .get(url)
-                .query(&[("ids", ids)])
-                .send()
-                .await?
-                .error_for_status()?;
-            let values: HashMap<String, serde_json::Value> = response.json().await?;
+            let mut request = self.client.get(url);
+            for id in chunk {
+                // Manifold expects repeated `ids` query parameters; a
+                // comma-joined value is rejected with HTTP 400.
+                request = request.query(&[("ids", id.as_str())]);
+            }
+            let response = request.send().await?.error_for_status()?;
+            // Response shape: {"<id>": {"prob": 0.28}, ...}
+            let values: HashMap<String, ManifoldProb> = response.json().await?;
             for (id, value) in values {
-                if let Some(probability) = value.as_f64() {
+                if let Some(probability) = value.prob {
                     result.insert(id, probability.clamp(0.0, 1.0));
                 }
             }
@@ -258,6 +316,32 @@ mod tests {
         assert!(market.close_time.is_some());
         assert!(market.oracle_price.is_none());
         assert_eq!(market.provider, "MANIFOLD");
+    }
+
+    #[test]
+    fn strike_is_parsed_from_question() {
+        let raw: ManifoldMarket = serde_json::from_value(serde_json::json!({
+            "id": "x", "slug": "y",
+            "question": "Bitcoin above $55k before the end of 2026?"
+        }))
+        .unwrap();
+        let market = convert_market(raw, "MANIFOLD");
+        assert_eq!(market.strike, Some(rust_decimal_macros::dec!(55_000)));
+
+        let raw: ManifoldMarket = serde_json::from_value(serde_json::json!({
+            "id": "x", "slug": "y",
+            "question": "Will Bitcoin close above $150,000 on December 31, 2026?"
+        }))
+        .unwrap();
+        let market = convert_market(raw, "MANIFOLD");
+        assert_eq!(market.strike, Some(rust_decimal_macros::dec!(150_000)));
+
+        let raw: ManifoldMarket = serde_json::from_value(serde_json::json!({
+            "id": "x", "slug": "y", "question": "Will it rain tomorrow?"
+        }))
+        .unwrap();
+        let market = convert_market(raw, "MANIFOLD");
+        assert!(market.strike.is_none());
     }
 
     #[test]
@@ -309,5 +393,132 @@ mod tests {
         assert_eq!(provider.base_url(), DEFAULT_BASE_URL);
         let custom = ManifoldProvider::with_base_url("http://localhost:8080/v0");
         assert_eq!(custom.base_url(), "http://localhost:8080/v0");
+    }
+
+    /// Binds a fixture router to an ephemeral port and returns its base URL.
+    async fn spawn_fixture(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fixture");
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn probabilities_use_repeated_ids_and_parse_prob_objects() {
+        // Records the raw query so we can assert ids arrive as repeated
+        // parameters (Manifold rejects comma-joined ids with HTTP 400).
+        let app = axum::Router::new().route(
+            "/market-probs",
+            axum::routing::get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                let query = query.unwrap_or_default();
+                let ids: Vec<String> = query
+                    .split('&')
+                    .filter_map(|pair| pair.strip_prefix("ids=").map(str::to_string))
+                    .collect();
+                if ids.iter().any(|id| id.contains(',')) {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"message":"Error validating request.","details":[{"field":"ids","error":"Expected array, received string"}]}"#
+                            .to_string(),
+                    );
+                }
+                let mut body = String::from("{");
+                for (index, id) in ids.iter().enumerate() {
+                    if index > 0 {
+                        body.push(',');
+                    }
+                    body.push('"');
+                    body.push_str(id);
+                    body.push_str("\":{\"prob\":0.28}");
+                }
+                body.push('}');
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }),
+        );
+        let base_url = spawn_fixture(app).await;
+        let provider = ManifoldProvider::with_base_url(base_url);
+
+        let ids = vec!["9lOnq0ANlR".to_string(), "0Nh2qNNuNR".to_string()];
+        let probs = provider.get_probabilities(&ids).await.unwrap();
+        assert_eq!(probs.len(), 2);
+        assert!((probs["9lOnq0ANlR"] - 0.28).abs() < f64::EPSILON);
+        assert!((probs["0Nh2qNNuNR"] - 0.28).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn probabilities_skip_null_entries() {
+        let app = axum::Router::new().route(
+            "/market-probs",
+            axum::routing::get(|| async move {
+                axum::Json(serde_json::json!({"perp-id": {"prob": null}, "bin-id": {"prob": 0.4}}))
+            }),
+        );
+        let base_url = spawn_fixture(app).await;
+        let provider = ManifoldProvider::with_base_url(base_url);
+
+        let ids = vec!["perp-id".to_string(), "bin-id".to_string()];
+        let probs = provider.get_probabilities(&ids).await.unwrap();
+        assert_eq!(probs.len(), 1);
+        assert!(probs.contains_key("bin-id"));
+    }
+
+    #[tokio::test]
+    async fn probabilities_propagate_http_errors() {
+        let app = axum::Router::new().route(
+            "/market-probs",
+            axum::routing::get(|| async move {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "Expected array, received string",
+                )
+            }),
+        );
+        let base_url = spawn_fixture(app).await;
+        let provider = ManifoldProvider::with_base_url(base_url);
+
+        let ids = vec!["a,b".to_string()];
+        let error = provider.get_probabilities(&ids).await.unwrap_err();
+        assert!(matches!(error, super::super::PredictionError::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn market_lookup_by_slug() {
+        let app = axum::Router::new().route(
+            "/slug/{slug}",
+            axum::routing::get(|_slug: String| async move { axum::Json(market_json("")) }),
+        );
+        let base_url = spawn_fixture(app).await;
+        let provider = ManifoldProvider::with_base_url(base_url);
+
+        let market = provider.get_market("test-market").await.unwrap();
+        assert_eq!(market.id, "abc123");
+        assert!((market.probability - 0.72).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn search_returns_market_list() {
+        let app = axum::Router::new().route(
+            "/search-markets",
+            axum::routing::get(|| async move {
+                axum::Json(serde_json::json!([
+                    market_json(""),
+                    market_json(r#","probability": 0.1"#)
+                ]))
+            }),
+        );
+        let base_url = spawn_fixture(app).await;
+        let provider = ManifoldProvider::with_base_url(base_url);
+
+        let markets = provider.search_markets("bitcoin", 10).await.unwrap();
+        assert_eq!(markets.len(), 2);
     }
 }

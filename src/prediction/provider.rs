@@ -54,6 +54,15 @@ pub trait PredictionMarketProvider: Send + Sync {
     /// Tests the connection to the provider.
     async fn ping(&self) -> PredictionResult<()>;
 
+    /// Advances the provider's internal state by one step.
+    ///
+    /// The simulated provider jitters probabilities so the monitoring view
+    /// shows moving likelihoods between refreshes; live providers keep the
+    /// default no-op.
+    async fn advance(&self) -> PredictionResult<()> {
+        Ok(())
+    }
+
     /// Looks up a single market by its slug.
     async fn get_market(&self, slug: &str) -> PredictionResult<PredictionMarket>;
 
@@ -85,8 +94,10 @@ pub trait PredictionMarketProvider: Send + Sync {
             slug: market.slug,
             symbol: symbol.to_string(),
             probability,
+            strike: market.strike,
             oracle_price,
             volume: market.volume,
+            close_time: market.close_time,
             captured_at: chrono::Utc::now(),
         })
     }

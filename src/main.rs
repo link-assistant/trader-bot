@@ -8,15 +8,17 @@
 //! 3. Configuration file (lenv or json)
 //! 4. Default values
 
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 use trader_bot::cli::Cli;
 use trader_bot::domain::{DesiredAllocation, PlannedOrder, PlannedOrders};
+use trader_bot::prediction::BinancePriceProvider;
 use trader_bot::prelude::*;
-use trader_bot::simulator::SimulatedExchange;
+use trader_bot::simulator::{PriceModel, SimulatedExchange};
 
 #[tokio::main]
 async fn main() {
@@ -34,8 +36,11 @@ async fn main() {
 
     // Demo data export for the GitHub Pages demo: write the static overview
     // JSON and exit (self-contained, no server, no configuration needed).
+    // The reference time is fixed so repeated exports are byte-identical
+    // (review item 10).
     if let Some(path) = &cli.monitor_export {
-        match trader_bot::monitoring::write_demo_overview(path, chrono::Utc::now()).await {
+        let reference = trader_bot::monitoring::export_reference_time();
+        match trader_bot::monitoring::write_demo_overview(path, reference).await {
             Ok(()) => info!("Wrote demo overview to {}", path.display()),
             Err(e) => {
                 error!("Demo export failed: {e}");
@@ -303,76 +308,231 @@ async fn demo_simulation(cli: &Cli) {
     info!("Demo complete!");
 }
 
-/// Runs the monitoring web view (issue #14) with simulated data.
+/// Runs the monitoring web view (issue #14).
 ///
 /// Serves the web view at `http://{monitor_bind}:{monitor_port}` and refreshes
-/// exchange prices, prediction-market snapshots, likelihood bands, and the
-/// bot's planned orders on a fixed interval.
+/// exchange prices, prediction-market snapshots, likelihood bands,
+/// price-range distributions, and the bot's trading activity on a fixed
+/// interval.
+///
+/// The prediction venue is selected with `--monitor-venue` (`simulated` or
+/// `manifold`); `--monitor-market SLUG[=SYMBOL]` points the Manifold venue at
+/// real markets. `--monitor-live-prices` pulls live Binance tickers (R5) and
+/// `--monitor-cors` enables cross-origin API access.
 async fn monitor_mode(cli: &Cli) {
     info!("Running monitoring web view...");
 
-    // Simulated exchange with crypto instruments.
-    let exchange = Arc::new(SimulatedExchange::new("USD"));
-    exchange.add_instrument("BTC-USD", "Bitcoin", dec!(50_000), 1);
-    exchange.add_instrument("ETH-USD", "Ethereum", dec!(3_000), 1);
-    exchange.create_account("monitor_account", dec!(100_000));
+    let interval = Duration::from_secs(cli.monitor_interval.unwrap_or(15));
 
-    // Simulated prediction markets tracking the same symbols.
-    let provider = Arc::new(SimulatedPredictionProvider::new());
-    provider
-        .add_market(
-            "bitcoin-price-usd",
-            "Will Bitcoin be above $50,000 at the end of the month?",
-            0.62,
-            Some(dec!(50_000)),
-            1_250.0,
-        )
-        .await;
-    provider
-        .add_market(
-            "ethereum-price-usd",
-            "Will Ethereum be above $3,000 at the end of the month?",
-            0.45,
-            Some(dec!(3_000)),
-            860.0,
-        )
-        .await;
-
-    let state = Arc::new(MonitoringState::new());
-
-    // Target allocation so the bot's planned orders are visible in the view.
+    // Target allocation so the bot's trading is visible in the view.
     let mut target = DesiredAllocation::new();
     target.set("BTC-USD", dec!(60));
     target.set("ETH-USD", dec!(40));
 
-    let interval_secs = cli.monitor_interval.unwrap_or(15);
+    match cli.monitor_venue.to_lowercase().as_str() {
+        "manifold" => {
+            let markets = parse_market_specs(&cli.monitor_market);
+            if markets.is_empty() {
+                error!(
+                    "--monitor-venue manifold requires at least one --monitor-market \
+                     (SLUG or SLUG=SYMBOL), e.g. --monitor-market bitcoin-price=BTC-USD"
+                );
+                std::process::exit(1);
+            }
+            let symbols = unique_symbols(&markets);
+            info!(
+                "Manifold venue: {} market(s), symbols: {}",
+                markets.len(),
+                symbols.join(", ")
+            );
+            let exchange = build_exchange(&symbols);
+            let provider = Arc::new(ManifoldProvider::new());
+            run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
+        }
+        "simulated" => {
+            // Simulated prediction markets tracking the same symbols.
+            let provider = Arc::new(SimulatedPredictionProvider::new());
+            provider
+                .add_market(
+                    "bitcoin-price-usd",
+                    "Will Bitcoin be above $50,000 at the end of the month?",
+                    0.62,
+                    Some(dec!(50_000)),
+                    1_250.0,
+                )
+                .await;
+            provider
+                .add_market(
+                    "ethereum-price-usd",
+                    "Will Ethereum be above $3,000 at the end of the month?",
+                    0.45,
+                    Some(dec!(3_000)),
+                    860.0,
+                )
+                .await;
+
+            let symbols = vec!["BTC-USD".to_string(), "ETH-USD".to_string()];
+            let markets = vec![
+                ("bitcoin-price-usd".to_string(), "BTC-USD".to_string()),
+                ("ethereum-price-usd".to_string(), "ETH-USD".to_string()),
+            ];
+            let exchange = build_exchange(&symbols);
+            run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
+        }
+        venue => {
+            error!("unknown --monitor-venue {venue:?}; expected \"simulated\" or \"manifold\"");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Builds the simulated exchange with an instrument per tracked symbol.
+///
+/// Prices use a mean-reverting model so the monitoring feed moves on every
+/// refresh (the review flagged the static default as a dead feed) while
+/// staying near the default price.
+fn build_exchange(symbols: &[String]) -> Arc<SimulatedExchange> {
+    let exchange = SimulatedExchange::new("USD");
+    for symbol in symbols {
+        let price = default_price(symbol);
+        exchange.add_instrument(symbol, symbol.as_str(), price, 1);
+        exchange.market().write().unwrap().set_price_model(
+            symbol,
+            PriceModel::MeanReverting {
+                mean: price,
+                reversion_speed: dec!(0.5),
+                volatility: dec!(0.3),
+            },
+        );
+    }
+    exchange.create_account("monitor_account", dec!(100_000));
+    Arc::new(exchange)
+}
+
+/// Default simulated price for an instrument the monitoring view tracks.
+fn default_price(symbol: &str) -> Decimal {
+    match symbol {
+        "BTC-USD" => dec!(50_000),
+        "ETH-USD" => dec!(3_000),
+        "SOL-USD" => dec!(150),
+        _ => dec!(100),
+    }
+}
+
+/// Parses `--monitor-market` entries: `SLUG` or `SLUG=SYMBOL`.
+///
+/// Entries without an explicit symbol get one inferred from the slug
+/// (bitcoin/btc -> BTC-USD, ethereum/eth -> ETH-USD, solana/sol -> SOL-USD).
+fn parse_market_specs(specs: &[String]) -> Vec<(String, String)> {
+    let mut markets = Vec::new();
+    for spec in specs {
+        let (slug, symbol) = if let Some((slug, symbol)) = spec.split_once('=') {
+            (slug.trim(), symbol.trim().to_uppercase())
+        } else {
+            let inferred = infer_symbol(spec);
+            if inferred.is_empty() {
+                warn!("cannot infer a symbol for market {spec:?}; use SLUG=SYMBOL");
+                continue;
+            }
+            (spec.trim(), inferred)
+        };
+        if slug.is_empty() || symbol.is_empty() {
+            continue;
+        }
+        markets.push((slug.to_string(), symbol));
+    }
+    markets
+}
+
+/// Infers an exchange symbol from a market slug or question text.
+///
+/// Short codes (`btc`, `eth`, `sol`) only match as whole tokens so words
+/// like "whether" are not mistaken for "eth".
+fn infer_symbol(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+
+    if tokens.contains(&"bitcoin") || tokens.contains(&"btc") || lower.contains("bitcoin") {
+        "BTC-USD".to_string()
+    } else if tokens.contains(&"ethereum") || tokens.contains(&"eth") || lower.contains("ethereum")
+    {
+        "ETH-USD".to_string()
+    } else if tokens.contains(&"solana") || tokens.contains(&"sol") || lower.contains("solana") {
+        "SOL-USD".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Deduplicates the symbols referenced by the market list.
+fn unique_symbols(markets: &[(String, String)]) -> Vec<String> {
+    let mut symbols: Vec<String> = Vec::new();
+    for (_, symbol) in markets {
+        if !symbols.contains(symbol) {
+            symbols.push(symbol.clone());
+        }
+    }
+    symbols
+}
+
+/// Wires the runner and server for one venue and serves until interrupted.
+async fn run_monitor<E, P>(
+    exchange: Arc<E>,
+    provider: Arc<P>,
+    symbols: Vec<String>,
+    markets: Vec<(String, String)>,
+    target: DesiredAllocation,
+    interval: Duration,
+    cli: &Cli,
+) where
+    E: ExchangeProvider + 'static,
+    P: PredictionMarketProvider + 'static,
+{
+    let state = Arc::new(MonitoringState::new());
+
     let mut runner = MonitoringRunner::new(
         Arc::clone(&exchange),
         Arc::clone(&provider),
         Arc::clone(&state),
-        vec!["BTC-USD".to_string(), "ETH-USD".to_string()],
-        vec![
-            ("bitcoin-price-usd".to_string(), "BTC-USD".to_string()),
-            ("ethereum-price-usd".to_string(), "ETH-USD".to_string()),
-        ],
-        Duration::from_secs(interval_secs),
+        symbols,
+        markets,
+        interval,
     )
-    .with_plan("monitor_account", target);
+    // R6: run a real rebalancing cycle each refresh so the view shows the
+    // bot's placed orders (status and fills), wallet, and positions.
+    .with_trading("monitor_account", target);
+
+    if cli.monitor_live_prices {
+        runner = runner.with_live_prices(Arc::new(BinancePriceProvider::new()));
+        info!("Live Binance prices enabled (R5)");
+    }
+
+    info!("Prediction venue: {} ({})", provider.name(), provider.id());
 
     // Refresh once immediately so the view has data on first load.
     runner.refresh_once().await;
 
     let bind = cli.monitor_bind.clone();
     let port = cli.monitor_port;
+    let cors = cli.monitor_cors;
     let server = tokio::spawn(async move {
-        trader_bot::monitoring::serve(Arc::clone(&state), &bind, port).await
+        trader_bot::monitoring::serve(Arc::clone(&state), &bind, port, cors).await
     });
     let refresh = tokio::spawn(async move { runner.run().await });
 
     tokio::select! {
         result = server => {
-            if let Err(e) = result {
-                error!("Monitoring server failed: {e}");
+            match result {
+                Ok(Ok(())) => info!("Monitoring server stopped"),
+                // A bind failure must exit non-zero (review item 17).
+                Ok(Err(e)) => {
+                    error!("Monitoring server failed: {e}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    error!("Monitoring server task panicked: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         result = refresh => {

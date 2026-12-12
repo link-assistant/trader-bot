@@ -112,10 +112,10 @@ Fragment Check (skipped for docs-only changes) → Lint and Format → Test (3 O
 
 | Change | Pipeline effect |
 | --- | --- |
-| This PR (docs-only) | Changelog job **skipped** (`scripts/detect-code-changes.mjs` excludes `docs/` and `*.md`); lint/test/build still run and must stay green. |
-| Phase 1–3 (Rust) | Changelog fragment **required** in `changelog.d/` (CONTRIBUTING.md); clippy pedantic+nursery with `-Dwarnings` applies; new files must stay under the 1000-line limit (`scripts/check-file-size.mjs` for `.rs`). |
-| Phase 4 (`web/`) | `detect-code-changes.mjs` only tracks code paths relevant to the Rust release; the `web/` build is additive. If frontend checks are desired, add a separate `web-ci` job (npm ci + lint + vitest + build) rather than touching the Rust jobs. |
-| Dependencies added (axum, tokio-tungstenite, reqwest, metrics-exporter-prometheus) | `cargo publish --dry-run --locked` in the Build job requires an updated `Cargo.lock` — committed with the change. |
+| This PR (docs + implementation) | Changelog fragment **required** in `changelog.d/` (code changes present); lint/test/build/browser-smoke must all stay green. |
+| Rust implementation (Phases 1–3) | Changelog fragment **required** in `changelog.d/` (CONTRIBUTING.md); clippy pedantic+nursery with `-Dwarnings` applies; new files must stay under the 1000-line limit (`scripts/check-file-size.mjs` for `.rs`). |
+| Web frontend (Phase 4, `web/`) | No build step (UMD React + htm + import-mapped ESM), so no npm build job. CI covers it with a module-aware syntax check (`node --input-type=module --check < web/app.js`) in the lint job and a `browser-smoke` job (headless Chrome via puppeteer-core) that loads both the live server and the static demo payload, asserting the chart canvas renders with no console errors. |
+| Dependencies added (axum, reqwest, tower-http) | `cargo publish --dry-run --locked` in the Build job requires an updated `Cargo.lock` — committed with the change. |
 
 Guardrails already in place that the plan respects: `unsafe_code = "forbid"`,
 clippy warn-level pedantic/nursery lints, 1000-line file cap, changelog
@@ -142,13 +142,18 @@ WS reconnect logic must be tested on Windows too).
 - [x] List of each and all requirements (R10) — **this PR**
 - [x] Solutions + solution plans per requirement with library survey (R11) — **this PR**
 - [x] Single draft PR, single working session, CI/CD fully green (R12) — **this PR**
-- [ ] Phase 1–5 implementation per the roadmap above (follow-up PRs referencing #14)
+- [x] Implementation in the same PR as the docs (review request): R1–R6 delivered
+  (web view, likelihood stripes, dashed projection to resolution horizon, R4
+  p10/p90 overlays, R5 live Binance prices + Manifold venue, R6 bot monitoring
+  panels + chart markers) plus metrics/health monitoring systems — **this PR**
 
-## 6. PR logistics for this documentation PR
+## 6. PR logistics for this documentation + implementation PR
 
 - Branch: `issue-14-<12 hex>` (repo convention, see 01-issue-data.md §4.5).
-- PR: **draft**, titled `docs: add case study for issue #14 (web view for prices vs prediction markets)`,
-  body links `Closes #14` context and summarizes deliverables.
-- CI expectations: changelog job skipped (docs-only); lint/test/build must pass —
-  baseline verified green locally and on `main` before branching (01-issue-data.md §4.4).
-- Marked ready for review once CI is fully green.
+- PR: **draft**, titled `feat: web view for monitoring prices vs prediction
+  markets (issue #14)`, body references `Refs #14` (the PR delivers docs *and*
+  implementation; the issue stays open until the reviewer confirms).
+- CI expectations: changelog fragment present; lint/test/build/browser-smoke
+  must pass — verified green locally before pushing.
+- Marked ready for review once CI is fully green and the review feedback is
+  addressed.

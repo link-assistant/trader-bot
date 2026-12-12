@@ -16,7 +16,7 @@ mod runner;
 mod server;
 mod state;
 
-pub use demo::{write_demo_overview, DemoExportError};
+pub use demo::{export_reference_time, write_demo_overview, DemoExportError};
 pub use runner::{MonitoringRunner, BAND_COUNT, BAND_SPREAD, DEFAULT_REFRESH_INTERVAL};
 pub use server::{router, serve};
 pub use state::{BandHistoryEntry, MonitoringState, PricePoint};
