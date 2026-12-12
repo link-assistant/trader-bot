@@ -62,6 +62,19 @@ Research conclusion (details in [03-research.md](03-research.md) and
   offline development of the web view. A new `prediction` module plus an `axum`
   HTTP/WebSocket service would expose everything to the React frontend.
 
-This PR delivers the case-study documentation required by the issue; the
-implementation phases are planned in
-[05-implementation-plan.md](05-implementation-plan.md).
+This PR delivers **both** the case-study documentation required by the issue
+**and** the first working implementation slice:
+
+- `src/prediction/` — `PredictionMarketProvider` trait, live `ManifoldProvider`,
+  `SimulatedPredictionProvider`, and likelihood-band computation (Phase 1 core).
+- `src/monitoring/` — `axum` JSON API + embedded React frontend, refresh loop,
+  shared state (Phase 3 core).
+- `web/` — React 18 + Lightweight Charts 5.4 view with blue likelihood stripes,
+  dashed trend-line continuation, 24h high/low overlays, and a planned-orders
+  panel (Phase 4 core).
+- `--monitor` CLI mode running the whole view with simulated data.
+
+The remaining phases (Polymarket/Kalshi providers, WebSocket streaming,
+Binance adapter completion) stay planned in
+[05-implementation-plan.md](05-implementation-plan.md), which now tracks the
+implementation status of every step.

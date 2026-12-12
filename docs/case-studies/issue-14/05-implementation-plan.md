@@ -4,6 +4,24 @@ This document sequences the feature implementation (R1–R7) planned in
 [04-solutions.md](04-solutions.md), defines the testing strategy, analyzes the
 impact on the existing CI/CD pipeline, and lists risks.
 
+## 0. Implementation status (updated in this PR)
+
+This PR lands the first implementation slice alongside the case study:
+
+| Planned step | Status | Where |
+| --- | --- | --- |
+| 1.1 `prediction` module (trait + types) | ✅ Done (adapted: `PredictionMarket`, `PredictionSnapshot`, `LikelihoodBand` instead of range buckets) | `src/prediction/types.rs`, `src/prediction/provider.rs` |
+| 1.2 `ManifoldProvider` | ✅ Done (perp markets derive a bullish proxy from long/short pools; `probability: null` handled) | `src/prediction/manifold.rs` |
+| 1.6 `SimulatedPredictionProvider` | ✅ Done | `src/prediction/simulated.rs` |
+| 1.7 Projection math | ✅ Done client-side (dashed continuation to most-likely band midpoint) | `web/app.js` |
+| Phase 3 API service | ✅ Done (HTTP/JSON; WebSocket deferred to Phase 2) | `src/monitoring/server.rs` |
+| Phase 4 frontend | ✅ Done (React 18 UMD + Lightweight Charts 5.4 + heatmap plugin, no build step) | `web/index.html`, `web/app.js`, `web/styles.css` |
+| Bot monitoring panel | ✅ Done (planned orders + buy/sell totals from `BalancerEngine` dry run) | `src/monitoring/runner.rs`, `web/app.js` |
+| `--monitor` CLI mode | ✅ Done (`--monitor-bind`, `--monitor-port`, `--monitor-interval`) | `src/cli.rs`, `src/main.rs` |
+| 1.3/1.4 Polymarket/Kalshi providers | ⏳ Planned | — |
+| 1.5 `RangeAggregator` cross-venue merge | ⏳ Planned | — |
+| Phase 2 WebSocket streaming + Binance adapter | ⏳ Planned | — |
+
 ## 1. Phased roadmap
 
 Each phase is independently reviewable and shippable; phases may be separate PRs
