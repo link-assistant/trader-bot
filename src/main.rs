@@ -32,6 +32,19 @@ async fn main() {
     info!("Trader Bot v{}", trader_bot::VERSION);
     debug!("CLI options: {:?}", cli);
 
+    // Demo data export for the GitHub Pages demo: write the static overview
+    // JSON and exit (self-contained, no server, no configuration needed).
+    if let Some(path) = &cli.monitor_export {
+        match trader_bot::monitoring::write_demo_overview(path, chrono::Utc::now()).await {
+            Ok(()) => info!("Wrote demo overview to {}", path.display()),
+            Err(e) => {
+                error!("Demo export failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // Monitoring web view mode is self-contained (simulated data), so it is
     // handled before any configuration is loaded.
     if cli.monitor {

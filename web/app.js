@@ -15,6 +15,22 @@ const html = window.htm.bind(createElement);
 
 const POLL_MS = 5000;
 const PROJECTION_SECONDS = 300;
+const DEFAULT_API_BASE = 'api/v1';
+const DEMO_DATA_URL = 'data/overview.json';
+
+/**
+ * Resolves the API base URL.
+ *
+ * Priority: `?api=` query parameter, then `window.TRADER_BOT_API_BASE`,
+ * then the same-origin default (`api/v1`). Relative bases work both on the
+ * Rust server (mounted at `/`) and on GitHub Pages (mounted at a subpath).
+ */
+function resolveApiBase() {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get('api');
+  const base = fromQuery || window.TRADER_BOT_API_BASE || DEFAULT_API_BASE;
+  return base.replace(/\/+$/, '');
+}
 
 /** Parses a Decimal or number into a finite JS number, or null. */
 function num(value) {
@@ -41,8 +57,17 @@ function toTime(iso) {
   return Math.floor(Date.parse(iso) / 1000);
 }
 
-async function fetchOverview() {
-  const response = await fetch('/api/v1/overview');
+async function fetchOverview(apiBase) {
+  const response = await fetch(`${apiBase}/overview`);
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+/** Loads the committed static demo payload (GitHub Pages fallback). */
+async function fetchDemoOverview() {
+  const response = await fetch(DEMO_DATA_URL);
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }
@@ -263,32 +288,66 @@ function App() {
   const [data, setData] = useState(null);
   const [symbol, setSymbol] = useState(null);
   const [error, setError] = useState(null);
+  const [demo, setDemo] = useState(false);
   const [lastFetch, setLastFetch] = useState(null);
   const containerRef = useRef(null);
   const viewRef = useRef(null);
+  const demoRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
+    let timer = null;
+    const apiBase = resolveApiBase();
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
     const poll = async () => {
       try {
-        const overview = await fetchOverview();
+        const overview = await fetchOverview(apiBase);
         if (cancelled) {
           return;
         }
         setData(overview);
+        setDemo(false);
         setError(null);
         setLastFetch(new Date());
       } catch (err) {
-        if (!cancelled) {
-          setError(String(err));
+        if (cancelled) {
+          return;
+        }
+        // Live API unreachable: fall back to the static demo payload so the
+        // view still works (e.g. the GitHub Pages deployment).
+        try {
+          const demoOverview = await fetchDemoOverview();
+          if (cancelled) {
+            return;
+          }
+          setData(demoOverview);
+          setDemo(true);
+          demoRef.current = true;
+          setError(null);
+          setLastFetch(new Date());
+          stop(); // demo data is static — no need to keep polling
+        } catch {
+          if (!cancelled) {
+            setError(String(err));
+          }
         }
       }
     };
-    poll();
-    const timer = setInterval(poll, POLL_MS);
+
+    poll().then(() => {
+      if (!cancelled && !demoRef.current) {
+        timer = setInterval(poll, POLL_MS);
+      }
+    });
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, []);
 
@@ -332,6 +391,12 @@ function App() {
       <header>
         <h1>Prices vs Prediction Markets</h1>
         <div class="status">
+          ${demo
+            ? html`<span
+                class="demo-badge"
+                title="No live API reachable — showing the static demo payload"
+                >demo</span>`
+            : null}
           ${error
             ? html`<span class="error">refresh failed: ${error}</span>`
             : html`<span class="muted">

@@ -17,4 +17,12 @@ bump: minor
   - Bot monitoring panel showing planned orders with buy/sell totals
   - `--monitor` CLI mode (with `--monitor-bind`, `--monitor-port`,
     `--monitor-interval`) that runs the web view with simulated data
+  - GitHub Pages demo: `.github/workflows/pages.yml` deploys the static `web/`
+    view; the frontend resolves its API base (`?api=` query param,
+    `window.TRADER_BOT_API_BASE`, or same-origin default) and falls back to a
+    committed deterministic demo payload with a "demo" badge when no live API
+    is reachable
+  - `--monitor-export <path>` CLI flag generating `web/data/overview.json`
+    through the same `OverviewResponse` shape as the live `/api/v1/overview`;
+    the server also serves it at `/data/overview.json`
 - Case study documentation for issue #14 in `docs/case-studies/issue-14/`

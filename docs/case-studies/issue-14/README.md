@@ -73,6 +73,11 @@ This PR delivers **both** the case-study documentation required by the issue
   dashed trend-line continuation, 24h high/low overlays, and a planned-orders
   panel (Phase 4 core).
 - `--monitor` CLI mode running the whole view with simulated data.
+- GitHub Pages demo — `.github/workflows/pages.yml` deploys the static `web/`
+  view to <https://link-assistant.github.io/trader-bot/>; when no live API is
+  reachable the view falls back to the committed deterministic demo payload
+  (`web/data/overview.json`, regenerated with `--monitor-export <path>`) and
+  shows a "demo" badge.
 
 The remaining phases (Polymarket/Kalshi providers, WebSocket streaming,
 Binance adapter completion) stay planned in

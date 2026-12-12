@@ -18,6 +18,8 @@ This PR lands the first implementation slice alongside the case study:
 | Phase 4 frontend | ✅ Done (React 18 UMD + Lightweight Charts 5.4 + heatmap plugin, no build step) | `web/index.html`, `web/app.js`, `web/styles.css` |
 | Bot monitoring panel | ✅ Done (planned orders + buy/sell totals from `BalancerEngine` dry run) | `src/monitoring/runner.rs`, `web/app.js` |
 | `--monitor` CLI mode | ✅ Done (`--monitor-bind`, `--monitor-port`, `--monitor-interval`) | `src/cli.rs`, `src/main.rs` |
+| GitHub Pages demo | ✅ Done (static `web/` deploy + deterministic demo payload + demo badge fallback) | `.github/workflows/pages.yml`, `src/monitoring/demo.rs`, `web/data/overview.json` |
+| `--monitor-export` demo export | ✅ Done (writes `web/data/overview.json` through the same `OverviewResponse` shape as the live API) | `src/monitoring/demo.rs`, `src/cli.rs` |
 | 1.3/1.4 Polymarket/Kalshi providers | ⏳ Planned | — |
 | 1.5 `RangeAggregator` cross-venue merge | ⏳ Planned | — |
 | Phase 2 WebSocket streaming + Binance adapter | ⏳ Planned | — |

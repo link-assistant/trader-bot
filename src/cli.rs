@@ -88,6 +88,13 @@ pub struct Cli {
     /// Refresh interval in seconds for the monitoring loop.
     #[arg(long, env = "TRADER_BOT_MONITOR_INTERVAL")]
     pub monitor_interval: Option<u64>,
+
+    /// Write a deterministic demo overview JSON to the given path and exit.
+    ///
+    /// Used to (re)generate `web/data/overview.json`, the static payload
+    /// served by the GitHub Pages demo.
+    #[arg(long, value_name = "PATH", env = "TRADER_BOT_MONITOR_EXPORT")]
+    pub monitor_export: Option<PathBuf>,
 }
 
 impl Cli {
@@ -224,6 +231,8 @@ pub struct RuntimeConfig {
     pub monitor_port: u16,
     /// Refresh interval in seconds for the monitoring loop.
     pub monitor_interval: Option<u64>,
+    /// Path to write the demo overview JSON to (GitHub Pages demo data).
+    pub monitor_export: Option<PathBuf>,
     /// Application config from file.
     pub app_config: Option<AppConfig>,
 }
@@ -249,6 +258,7 @@ impl RuntimeConfig {
             monitor_bind: cli.monitor_bind,
             monitor_port: cli.monitor_port,
             monitor_interval: cli.monitor_interval,
+            monitor_export: cli.monitor_export,
             app_config,
         }
     }
@@ -315,6 +325,9 @@ impl RuntimeConfig {
                     None
                 }
             },
+            monitor_export: std::env::var("TRADER_BOT_MONITOR_EXPORT")
+                .ok()
+                .map(PathBuf::from),
             app_config: None,
         }
     }

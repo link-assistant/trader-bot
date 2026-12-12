@@ -89,7 +89,15 @@ impl MonitoringState {
 
     /// Marks the state as refreshed at the current time.
     pub async fn touch(&self) {
-        *self.updated_at.write().await = Some(Utc::now());
+        self.touch_at(Utc::now()).await;
+    }
+
+    /// Marks the state as refreshed at a specific time.
+    ///
+    /// Like [`Self::touch`], but lets callers stamp a deterministic time
+    /// (used by the demo data generator).
+    pub async fn touch_at(&self, time: DateTime<Utc>) {
+        *self.updated_at.write().await = Some(time);
     }
 
     /// Records a price point: updates the latest price and appends to the
@@ -124,6 +132,19 @@ impl MonitoringState {
     /// Records likelihood bands for a symbol: stores the latest bands and
     /// appends them to the band history used for the chart stripes.
     pub async fn record_bands(&self, symbol: &str, bands: Vec<LikelihoodBand>) {
+        self.record_bands_at(symbol, bands, Utc::now()).await;
+    }
+
+    /// Records likelihood bands captured at a specific time.
+    ///
+    /// Like [`Self::record_bands`], but lets callers backfill historical
+    /// stripe columns (used by the deterministic demo generator).
+    pub async fn record_bands_at(
+        &self,
+        symbol: &str,
+        bands: Vec<LikelihoodBand>,
+        captured_at: DateTime<Utc>,
+    ) {
         if bands.is_empty() {
             return;
         }
@@ -133,10 +154,7 @@ impl MonitoringState {
             .insert(symbol.to_string(), bands.clone());
         let mut band_history = self.band_history.write().await;
         let entries = band_history.entry(symbol.to_string()).or_default();
-        entries.push(BandHistoryEntry {
-            captured_at: Utc::now(),
-            bands,
-        });
+        entries.push(BandHistoryEntry { captured_at, bands });
         if entries.len() > MAX_BAND_ENTRIES_PER_SYMBOL {
             let overflow = entries.len() - MAX_BAND_ENTRIES_PER_SYMBOL;
             entries.drain(0..overflow);

@@ -46,6 +46,19 @@ header h1 {
   color: #ef5350;
 }
 
+.demo-badge {
+  background: rgba(41, 98, 255, 0.15);
+  color: #8ab4ff;
+  border: 1px solid #2962ff;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: help;
+}
+
 .tabs {
   display: flex;
   gap: 8px;
