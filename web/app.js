@@ -1,0 +1,908 @@
+import {
+  ColorType,
+  CrosshairMode,
+  LineSeries,
+  LineStyle,
+  createChart,
+  createSeriesMarkers,
+} from 'lightweight-charts';
+import { createHeatmapSeries } from '@tradingview/lwc-plugin-heatmap-series';
+
+const { createElement, useEffect, useRef, useState } = window.React;
+const html = window.htm.bind(createElement);
+
+const POLL_MS = 5000;
+const DEFAULT_API_BASE = 'api/v1';
+const DEMO_DATA_URL = 'data/overview.json';
+// Stripe column grid: columns are spaced exactly at the price series' bar
+// interval so the heatmap plugin tiles them into continuous horizontal
+// stripes (mismatched spacing renders as separated vertical strips). The
+// cap keeps the column count bounded when the price interval is very small.
+const MAX_STRIPE_COLUMNS = 3000;
+const DEFAULT_BAR_SECONDS = 300;
+// Stripe alpha ramp: equal steps from the first visible level up to the
+// maximum (0.45 — twice as transparent as the old 0.90 cap so the amber
+// price line stays readable over the stripes). The fully transparent (0)
+// step is never used: the ramp starts at the first visible level.
+const STRIPE_MAX_ALPHA = 0.45;
+const STRIPE_ALPHA_STEPS = 9;
+
+/**
+ * Resolves the API base URL.
+ *
+ * Priority: `?api=` query parameter, then `window.TRADER_BOT_API_BASE`,
+ * then the same-origin default (`api/v1`). Relative bases work both on the
+ * Rust server (mounted at `/`) and on GitHub Pages (mounted at a subpath).
+ */
+function resolveApiBase() {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get('api');
+  const base = fromQuery || window.TRADER_BOT_API_BASE || DEFAULT_API_BASE;
+  return base.replace(/\/+$/, '');
+}
+
+/** Parses a Decimal or number into a finite JS number, or null. */
+function num(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Parses a Money object ({amount, currency}) or a scalar into a number. */
+function money(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'object') {
+    return num(value.amount);
+  }
+  return num(value);
+}
+
+/**
+ * Converts a timestamp to UNIX seconds for lightweight-charts.
+ *
+ * Safari's date parser is strict about ISO-8601, so fractional seconds
+ * (RFC3339 nanoseconds) are stripped and a missing UTC designator is added.
+ * Returns null when the value cannot be parsed.
+ */
+function toTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.floor(value);
+  }
+  if (typeof value !== 'string' || value.length === 0) {
+    return null;
+  }
+  let text = value.replace(/[.,]\d+/, '');
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    text += 'Z';
+  }
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+/** Seconds elapsed since an ISO timestamp (for staleness display). */
+function ageSeconds(iso) {
+  const time = toTime(iso);
+  if (time === null) {
+    return null;
+  }
+  return Math.max(0, Math.floor(Date.now() / 1000) - time);
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+function fetchOverview(apiBase) {
+  return fetchJson(`${apiBase}/overview`);
+}
+
+function fetchHealth(apiBase) {
+  return fetchJson(`${apiBase}/health`);
+}
+
+/**
+ * Linearly interpolates band probabilities between neighbouring snapshots.
+ *
+ * Bands from consecutive snapshots share price boundaries, so probabilities
+ * are interpolated per band index.
+ */
+function interpolateBands(entries, time) {
+  if (time <= entries[0].time) {
+    return entries[0].bands;
+  }
+  const last = entries[entries.length - 1];
+  if (time >= last.time) {
+    return last.bands;
+  }
+  const after = entries.findIndex((entry) => entry.time >= time);
+  const before = entries[after - 1];
+  const span = entries[after].time - before.time;
+  const t = span > 0 ? (time - before.time) / span : 0;
+  const count = Math.min(before.bands.length, entries[after].bands.length);
+  const bands = [];
+  for (let index = 0; index < count; index += 1) {
+    const a = before.bands[index];
+    const b = entries[after].bands[index];
+    bands.push({
+      low: a.low,
+      high: a.high,
+      probability: a.probability + (b.probability - a.probability) * t,
+    });
+  }
+  return bands;
+}
+
+// Number of equal-width price buckets every band snapshot is resampled onto.
+// Shared grid boundaries make snapshots comparable per index, so the
+// heatmap renders as clean equal-height horizontal stripes.
+const STRIPE_GRID_BUCKETS = 40;
+
+/** Evaluates a piecewise-linear CDF (list of [price, cumulative] points). */
+function cdfAt(cdf, price) {
+  if (price <= cdf[0][0]) {
+    return cdf[0][1];
+  }
+  const last = cdf[cdf.length - 1];
+  if (price >= last[0]) {
+    return last[1];
+  }
+  for (let i = 1; i < cdf.length; i += 1) {
+    if (cdf[i][0] >= price) {
+      const [p0, c0] = cdf[i - 1];
+      const [p1, c1] = cdf[i];
+      return c0 + ((price - p0) / (p1 - p0)) * (c1 - c0);
+    }
+  }
+  return last[1];
+}
+
+/**
+ * Resamples every band snapshot onto one shared, fixed price grid.
+ *
+ * Raw snapshots have per-snapshot bucket boundaries (the distribution shifts
+ * with the price), so interpolating them band-by-band yields mismatched cell
+ * heights. Treating each snapshot as a piecewise-linear density, building its
+ * normalized CDF, and sampling CDF differences over a global grid gives every
+ * snapshot identical boundaries — equal-width buckets — which is what makes
+ * the stripes render as uniform horizontal bands.
+ */
+function resampleBands(entries) {
+  if (entries.length === 0) {
+    return [];
+  }
+  let min = Infinity;
+  let max = -Infinity;
+  for (const entry of entries) {
+    for (const band of entry.bands) {
+      if (band.low < min) min = band.low;
+      if (band.high > max) max = band.high;
+    }
+  }
+  if (!Number.isFinite(min) || max <= min) {
+    return [];
+  }
+  const width = (max - min) / STRIPE_GRID_BUCKETS;
+  const edges = [];
+  for (let i = 0; i <= STRIPE_GRID_BUCKETS; i += 1) {
+    edges.push(min + i * width);
+  }
+  return entries.map((entry) => {
+    const total = entry.bands.reduce((sum, band) => sum + band.probability, 0) || 1;
+    const cdf = [[entry.bands[0].low, 0]];
+    let cumulative = 0;
+    for (const band of entry.bands) {
+      cumulative += band.probability / total;
+      cdf.push([band.high, cumulative]);
+    }
+    const masses = [];
+    for (let i = 0; i < STRIPE_GRID_BUCKETS; i += 1) {
+      const lo = cdfAt(cdf, edges[i]);
+      const hi = cdfAt(cdf, edges[i + 1]);
+      masses.push(Math.max(0, hi - lo));
+    }
+    const massSum = masses.reduce((sum, mass) => sum + mass, 0) || 1;
+    return {
+      time: entry.time,
+      bands: masses.map((mass, i) => ({
+        low: edges[i],
+        high: edges[i + 1],
+        probability: mass / massSum,
+      })),
+    };
+  });
+}
+
+/**
+ * Densifies band snapshots into a continuous stripe field.
+ *
+ * Columns are spaced at the price series' bar interval (`priceStep`) so the
+ * heatmap plugin tiles them into contiguous columns; interpolating between
+ * snapshots — and extending the last snapshot to the prediction markets'
+ * resolution horizon — keeps the stripes reading as horizontal bands.
+ */
+function densifyStripes(entries, horizon, priceStep) {
+  if (entries.length === 0) {
+    return [];
+  }
+  const start = entries[0].time;
+  const end = Math.max(entries[entries.length - 1].time, horizon ?? 0);
+  const span = Math.max(1, end - start);
+  const step = Math.max(priceStep, Math.floor(span / MAX_STRIPE_COLUMNS));
+
+  const columns = [];
+  for (let time = start; time < end; time += step) {
+    columns.push({ time, bands: interpolateBands(entries, time) });
+  }
+  columns.push({ time: end, bands: interpolateBands(entries, end) });
+
+  return columns.map((column) => ({
+    time: column.time,
+    cells: column.bands.map((band) => ({
+      low: band.low,
+      high: band.high,
+      amount: band.probability,
+    })),
+  }));
+}
+
+/** Builds chart markers (R6) from the bot's trade history. */
+function buildTradeMarkers(trades, symbol) {
+  return (trades || [])
+    .filter((trade) => trade.symbol === symbol)
+    .map((trade) => {
+      const time = toTime(trade.created_at);
+      if (time === null) {
+        return null;
+      }
+      const buy = trade.direction === 'buy';
+      return {
+        time,
+        position: buy ? 'aboveBar' : 'belowBar',
+        color: buy ? '#26a69a' : '#ef5350',
+        shape: buy ? 'arrowUp' : 'arrowDown',
+        text: `${buy ? 'BUY' : 'SELL'} ${trade.filled_lots}/${trade.quantity_lots} ${trade.status}`,
+      };
+    })
+    .filter((marker) => marker !== null)
+    .sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Builds the chart view: exchange price line, blue likelihood stripes
+ * (heatmap), dashed trend continuation toward the most likely stripe spanning
+ * the prediction markets' resolution horizon, min/max price-at-time overlays
+ * derived from the prediction markets, and trade markers.
+ */
+function createChartView(container) {
+  const chart = createChart(container, {
+    autoSize: true,
+    layout: {
+      background: { type: ColorType.Solid, color: '#0d1117' },
+      textColor: '#9aa4b2',
+    },
+    grid: {
+      vertLines: { color: '#1c2430' },
+      horzLines: { color: '#1c2430' },
+    },
+    rightPriceScale: { borderColor: '#2a3441' },
+    timeScale: { borderColor: '#2a3441', timeVisible: true },
+    crosshair: { mode: CrosshairMode.Normal },
+    // Keep the stripe field behind the price line and markers when hovering.
+    hoveredSeriesOnTop: false,
+  });
+
+  // Amber price line — deliberately distinct from the blue likelihood stripes.
+  const priceSeries = chart.addSeries(LineSeries, {
+    color: '#ffb74d',
+    lineWidth: 2,
+  });
+
+  // Dashed continuation toward the most likely stripe. The horizon is the
+  // prediction markets' resolution (close) time, not a fixed short span.
+  const projectionSeries = chart.addSeries(LineSeries, {
+    color: '#8ab4ff',
+    lineWidth: 1,
+    lineStyle: LineStyle.Dashed,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+
+  // Blue horizontal stripes: opacity tracks the prediction-market likelihood.
+  // Alpha is normalized against the strongest band currently on screen so
+  // even low-mass distributions render with visible contrast. The ramp uses
+  // equal steps (0.05 apart) from the first visible level up to
+  // STRIPE_MAX_ALPHA; the fully transparent (0) step is unused.
+  let stripeMax = 1;
+  const heatmap = createHeatmapSeries(chart, {
+    cellShader: (amount) => {
+      if (!(amount > 0)) {
+        return 'rgba(41, 98, 255, 0)';
+      }
+      const t = Math.min(1, Math.max(0, amount / stripeMax));
+      const level = Math.max(1, Math.ceil(t * STRIPE_ALPHA_STEPS));
+      const alpha = (STRIPE_MAX_ALPHA * level) / STRIPE_ALPHA_STEPS;
+      return `rgba(41, 98, 255, ${alpha.toFixed(3)})`;
+    },
+    cellGap: 0,
+    cellBorderWidth: 0,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  });
+
+  const markers = createSeriesMarkers(priceSeries, []);
+
+  let overlayLines = [];
+  let lastSymbol = null;
+
+  return {
+    update(data, symbol) {
+      // Exchange price history.
+      const history = (data.history && data.history[symbol]) || [];
+      const points = history
+        .map((point) => ({
+          time: toTime(point.updated_at),
+          value: money(point.last_price),
+        }))
+        .filter((point) => point.value !== null && point.time !== null);
+      priceSeries.setData(points);
+
+      // Prediction-market resolution horizon (R3): the stripes and the dashed
+      // projection extend to the latest market close time.
+      const predictions = (data.predictions && data.predictions[symbol]) || [];
+      const closeTimes = predictions
+        .map((market) => toTime(market.close_time))
+        .filter((time) => time !== null);
+      const horizon = closeTimes.length > 0 ? Math.max(...closeTimes) : null;
+
+      // Blue horizontal stripes: densified band history tiled across the whole
+      // time frame (including the resolution horizon).
+      const bandHistory = (data.band_history && data.band_history[symbol]) || [];
+      const bandEntries = bandHistory
+        .map((entry) => ({
+          time: toTime(entry.captured_at),
+          bands: entry.bands || [],
+        }))
+        .filter((entry) => entry.time !== null && entry.bands.length > 0)
+        .sort((a, b) => a.time - b.time);
+
+      // Resample onto a shared price grid so every column has identical,
+      // equal-width bands (clean horizontal stripes), and space the columns
+      // at the price series' bar interval so the heatmap tiles continuously.
+      let priceStep = DEFAULT_BAR_SECONDS;
+      if (points.length > 1) {
+        const averageDelta = (points[points.length - 1].time - points[0].time) / (points.length - 1);
+        if (averageDelta > 0) {
+          priceStep = Math.round(averageDelta);
+        }
+      }
+      const stripes = densifyStripes(resampleBands(bandEntries), horizon, priceStep);
+      let maxAmount = 0.01;
+      for (const column of stripes) {
+        for (const cell of column.cells) {
+          if (cell.amount > maxAmount) {
+            maxAmount = cell.amount;
+          }
+        }
+      }
+      stripeMax = maxAmount;
+      heatmap.setData(stripes);
+
+      // Dashed continuation from the last price toward the most likely stripe,
+      // ending at the prediction markets' resolution time.
+      const projection = [];
+      const latestEntry = bandEntries[bandEntries.length - 1];
+      if (points.length > 0 && latestEntry && horizon !== null) {
+        const mostLikely = latestEntry.bands.reduce((best, band) =>
+          band.probability > best.probability ? band : best,
+        );
+        const target = (mostLikely.low + mostLikely.high) / 2;
+        const last = points[points.length - 1];
+        if (horizon > last.time) {
+          projection.push({ time: last.time, value: last.value });
+          projection.push({ time: horizon, value: target });
+        }
+      }
+      projectionSeries.setData(projection);
+
+      // Price-line overlays: 24h exchange high/low plus the min/max
+      // price-at-time (p10/p90) derived from the prediction-market
+      // distribution (R4).
+      for (const line of overlayLines) {
+        priceSeries.removePriceLine(line);
+      }
+      overlayLines = [];
+      const latestPrice = (data.prices || []).find(
+        (price) => price.symbol === symbol,
+      );
+      if (latestPrice) {
+        const high = money(latestPrice.high_24h);
+        const low = money(latestPrice.low_24h);
+        if (high !== null) {
+          overlayLines.push(
+            priceSeries.createPriceLine({
+              price: high,
+              color: '#26a69a',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: '24h high',
+            }),
+          );
+        }
+        if (low !== null) {
+          overlayLines.push(
+            priceSeries.createPriceLine({
+              price: low,
+              color: '#ef5350',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: '24h low',
+            }),
+          );
+        }
+      }
+      const range = data.ranges && data.ranges[symbol];
+      const percentiles = range && range.percentiles;
+      if (percentiles) {
+        const p10 = num(percentiles.p10);
+        const p90 = num(percentiles.p90);
+        if (p10 !== null) {
+          overlayLines.push(
+            priceSeries.createPriceLine({
+              price: p10,
+              color: '#ab47bc',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: 'prediction p10',
+            }),
+          );
+        }
+        if (p90 !== null) {
+          overlayLines.push(
+            priceSeries.createPriceLine({
+              price: p90,
+              color: '#ab47bc',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: 'prediction p90',
+            }),
+          );
+        }
+      }
+
+      // Trade markers on the price chart (R6).
+      markers.setMarkers(buildTradeMarkers(data.trades, symbol));
+
+      if (symbol !== lastSymbol) {
+        chart.timeScale().fitContent();
+        lastSymbol = symbol;
+      }
+    },
+    remove() {
+      chart.remove();
+    },
+  };
+}
+
+function SymbolTabs({ symbols, selected, onSelect }) {
+  return html`
+    <nav class="tabs">
+      ${symbols.map(
+        (symbol) => html`
+          <button
+            key=${symbol}
+            class="tab ${symbol === selected ? 'active' : ''}"
+            onClick=${() => onSelect(symbol)}
+          >${symbol}</button>
+        `,
+      )}
+    </nav>
+  `;
+}
+
+function Legend() {
+  return html`
+    <div class="legend">
+      <span><i class="swatch price"></i> price</span>
+      <span><i class="swatch stripe"></i> likelihood stripes</span>
+      <span><i class="swatch projection"></i> projection to resolution</span>
+      <span><i class="swatch percentile"></i> prediction p10/p90</span>
+      <span><i class="swatch high"></i> 24h high/low</span>
+    </div>
+  `;
+}
+
+function WalletPanel({ wallet }) {
+  if (!wallet) {
+    return html`
+      <section class="panel">
+        <h2>Wallet</h2>
+        <p class="muted">No wallet data.</p>
+      </section>
+    `;
+  }
+  return html`
+    <section class="panel">
+      <h2>Wallet</h2>
+      <dl class="stats">
+        <div>
+          <dt>Cash</dt>
+          <dd>${num(wallet.cash) ?? 0} ${wallet.base_currency ?? ''}</dd>
+        </div>
+        <div>
+          <dt>Total value</dt>
+          <dd>${num(wallet.total_value) ?? 0}</dd>
+        </div>
+        <div>
+          <dt>Cash %</dt>
+          <dd>${(num(wallet.cash_percentage) ?? 0).toFixed(1)}%</dd>
+        </div>
+        <div>
+          <dt>Positions</dt>
+          <dd>${wallet.position_count ?? 0}</dd>
+        </div>
+      </dl>
+    </section>
+  `;
+}
+
+function PositionsPanel({ positions }) {
+  const list = positions || [];
+  return html`
+    <section class="panel">
+      <h2>Positions</h2>
+      ${list.length === 0
+        ? html`<p class="muted">No open positions.</p>`
+        : html`
+            <table>
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Quantity</th>
+                  <th>Avg cost</th>
+                  <th>Current</th>
+                  <th>Market value</th>
+                  <th>Unrealized PnL</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${list.map(
+                  (position) => html`
+                    <tr key=${position.symbol}>
+                      <td>${position.symbol}</td>
+                      <td>${num(position.quantity)}</td>
+                      <td>${num(position.average_cost)}</td>
+                      <td>${num(position.current_price)}</td>
+                      <td>${num(position.market_value)}</td>
+                      <td class=${(num(position.unrealized_pnl) ?? 0) >= 0 ? 'gain' : 'loss'}>
+                        ${num(position.unrealized_pnl)}
+                      </td>
+                    </tr>
+                  `,
+                )}
+              </tbody>
+            </table>
+          `}
+    </section>
+  `;
+}
+
+function TradesPanel({ trades }) {
+  const list = trades || [];
+  return html`
+    <section class="panel">
+      <h2>Order activity</h2>
+      ${list.length === 0
+        ? html`<p class="muted">No orders placed yet.</p>`
+        : html`
+            <table>
+              <thead>
+                <tr>
+                  <th>Order</th>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th>Type</th>
+                  <th>Lots</th>
+                  <th>Filled</th>
+                  <th>Status</th>
+                  <th>Avg fill</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${list.map(
+                  (trade) => html`
+                    <tr key=${trade.id} class=${trade.direction === 'buy' ? 'buy' : 'sell'}>
+                      <td>${trade.id}</td>
+                      <td>${trade.symbol}</td>
+                      <td>${trade.direction}</td>
+                      <td>${trade.order_type}</td>
+                      <td>${trade.quantity_lots}</td>
+                      <td>${trade.filled_lots}</td>
+                      <td><span class="status-pill">${trade.status}</span></td>
+                      <td>${num(trade.average_fill_price) ?? '—'}</td>
+                      <td>${trade.updated_at ?? ''}</td>
+                    </tr>
+                  `,
+                )}
+              </tbody>
+            </table>
+          `}
+    </section>
+  `;
+}
+
+function OrdersPanel({ orders }) {
+  const accounts = Object.entries((orders && orders.orders) || {});
+  const totalBuy = money(orders && orders.total_buy_value);
+  const totalSell = money(orders && orders.total_sell_value);
+
+  return html`
+    <section class="panel">
+      <h2>Planned orders</h2>
+      ${accounts.length === 0
+        ? html`<p class="muted">No planned orders yet.</p>`
+        : accounts.map(
+            ([accountId, list]) => html`
+              <div key=${accountId} class="account">
+                <h3>${accountId}</h3>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Side</th>
+                      <th>Lots</th>
+                      <th>Est. price</th>
+                      <th>Est. value</th>
+                      <th>Current %</th>
+                      <th>Target %</th>
+                      <th>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${list.map(
+                      (order, index) => html`
+                        <tr
+                          key=${index}
+                          class=${order.direction === 'BUY' ? 'buy' : 'sell'}
+                        >
+                          <td>${order.symbol}</td>
+                          <td>${order.direction}</td>
+                          <td>${order.lots}</td>
+                          <td>${money(order.estimated_price)}</td>
+                          <td>${money(order.estimated_value)}</td>
+                          <td>${num(order.current_percent)}</td>
+                          <td>${num(order.target_percent)}</td>
+                          <td>${order.reason ?? ''}</td>
+                        </tr>
+                      `,
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            `,
+          )}
+      <p class="totals">
+        Total buy: <strong>${totalBuy ?? 0}</strong> · Total sell:
+        <strong>${totalSell ?? 0}</strong>
+      </p>
+    </section>
+  `;
+}
+
+function HealthPanel({ health }) {
+  if (!health) {
+    return null;
+  }
+  const feeds = Object.entries(health.feeds || {});
+  return html`
+    <section class="panel">
+      <h2>Feed health</h2>
+      <p class=${health.status === 'ok' ? 'ok' : 'warn'}>
+        status: ${health.status} · v${health.version} · refreshes:
+        ${health.refresh_count}
+      </p>
+      ${feeds.length === 0
+        ? html`<p class="muted">No feeds registered.</p>`
+        : html`
+            <table>
+              <thead>
+                <tr>
+                  <th>Feed</th>
+                  <th>Up</th>
+                  <th>Updates</th>
+                  <th>Failures</th>
+                  <th>Last success</th>
+                  <th>Last error</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${feeds.map(
+                  ([feed, entry]) => html`
+                    <tr key=${feed}>
+                      <td>${feed}</td>
+                      <td class=${entry.up ? 'ok' : 'warn'}>
+                        ${entry.up ? 'up' : 'down'}
+                      </td>
+                      <td>${entry.updates}</td>
+                      <td>${entry.failures}</td>
+                      <td>
+                        ${entry.last_success ?? '—'}${
+                          entry.last_success
+                            ? html` (${ageSeconds(entry.last_success)}s ago)`
+                            : null
+                        }
+                      </td>
+                      <td>${entry.last_error ?? ''}</td>
+                    </tr>
+                  `,
+                )}
+              </tbody>
+            </table>
+          `}
+    </section>
+  `;
+}
+
+function App() {
+  const [data, setData] = useState(null);
+  const [health, setHealth] = useState(null);
+  const [symbol, setSymbol] = useState(null);
+  const [error, setError] = useState(null);
+  const [demo, setDemo] = useState(false);
+  const [lastFetch, setLastFetch] = useState(null);
+  const containerRef = useRef(null);
+  const viewRef = useRef(null);
+  const demoRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+    const apiBase = resolveApiBase();
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const poll = async () => {
+      try {
+        const overview = await fetchOverview(apiBase);
+        if (cancelled) {
+          return;
+        }
+        setData(overview);
+        setDemo(false);
+        setError(null);
+        setLastFetch(new Date());
+        // Health is best-effort: a missing health endpoint must not break the
+        // main view.
+        try {
+          setHealth(await fetchHealth(apiBase));
+        } catch {
+          setHealth(null);
+        }
+      } catch (err) {
+        if (cancelled) {
+          return;
+        }
+        // Live API unreachable: fall back to the static demo payload so the
+        // view still works (e.g. the GitHub Pages deployment).
+        try {
+          const demoOverview = await fetchJson(DEMO_DATA_URL);
+          if (cancelled) {
+            return;
+          }
+          setData(demoOverview);
+          setDemo(true);
+          demoRef.current = true;
+          setHealth(null);
+          setError(null);
+          setLastFetch(new Date());
+          stop(); // demo data is static — no need to keep polling
+        } catch {
+          if (!cancelled) {
+            setError(String(err));
+          }
+        }
+      }
+    };
+
+    poll().then(() => {
+      if (!cancelled && !demoRef.current) {
+        timer = setInterval(poll, POLL_MS);
+      }
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
+
+  // Keep the selected symbol valid.
+  useEffect(() => {
+    if (!data) {
+      return;
+    }
+    const symbols = (data.prices || []).map((price) => price.symbol);
+    if (symbols.length === 0) {
+      return;
+    }
+    if (!symbol || !symbols.includes(symbol)) {
+      setSymbol(symbols[0]);
+    }
+  }, [data, symbol]);
+
+  // Create the chart once the container exists.
+  useEffect(() => {
+    if (!containerRef.current || viewRef.current) {
+      return undefined;
+    }
+    viewRef.current = createChartView(containerRef.current);
+    return () => {
+      viewRef.current.remove();
+      viewRef.current = null;
+    };
+  }, []);
+
+  // Push fresh data into the chart.
+  useEffect(() => {
+    if (data && symbol && viewRef.current) {
+      viewRef.current.update(data, symbol);
+    }
+  }, [data, symbol]);
+
+  const symbols = data ? (data.prices || []).map((price) => price.symbol) : [];
+
+  return html`
+    <div class="app">
+      <header>
+        <h1>Prices vs Prediction Markets</h1>
+        <div class="status">
+          ${demo
+            ? html`<span
+                class="demo-badge"
+                title="No live API reachable — showing the static demo payload"
+                >demo</span>`
+            : null}
+          ${error
+            ? html`<span class="error">refresh failed: ${error}</span>`
+            : html`<span class="muted">
+                updated ${lastFetch ? lastFetch.toLocaleTimeString() : '—'}
+              </span>`}
+        </div>
+      </header>
+      ${symbols.length > 0
+        ? html`<${SymbolTabs}
+            symbols=${symbols}
+            selected=${symbol}
+            onSelect=${setSymbol}
+          />`
+        : null}
+      <${Legend} />
+      <div ref=${containerRef} class="chart"></div>
+      <div class="panel-grid">
+        <${WalletPanel} wallet=${data ? data.wallet : null} />
+        <${HealthPanel} health=${health} />
+      </div>
+      <${PositionsPanel} positions=${data ? data.positions : null} />
+      <${TradesPanel} trades=${data ? data.trades : null} />
+      <${OrdersPanel} orders=${data ? data.orders : null} />
+    </div>
+  `;
+}
+
+window.ReactDOM.createRoot(document.getElementById('root')).render(html`<${App} />`);

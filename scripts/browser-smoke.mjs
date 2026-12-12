@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+
+/**
+ * Browser smoke test for the monitoring web view.
+ *
+ * Loads the page in headless Chrome (via puppeteer-core against the system
+ * browser) and asserts that:
+ *   - the chart canvas renders,
+ *   - the React app mounts (no blank page),
+ *   - no uncaught console errors occur.
+ *
+ * Usage:
+ *   node scripts/browser-smoke.mjs <url> [--demo]
+ *
+ *   <url>   Page to load (live server root or static demo root).
+ *   --demo  Expect the demo badge (static fallback) instead of live data.
+ *
+ * The Chrome executable is resolved from CHROME_PATH, falling back to common
+ * system locations. Exits non-zero on any assertion failure.
+ */
+
+import { existsSync } from 'node:fs';
+import puppeteer from 'puppeteer-core';
+
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/snap/bin/chromium',
+].filter(Boolean);
+
+function resolveChrome() {
+  const found = CHROME_CANDIDATES.find((path) => existsSync(path));
+  if (!found) {
+    console.error(
+      'No Chrome/Chromium executable found. Set CHROME_PATH to the browser binary.',
+    );
+    process.exit(2);
+  }
+  return found;
+}
+
+const args = process.argv.slice(2);
+const url = args.find((arg) => !arg.startsWith('--'));
+const expectDemo = args.includes('--demo');
+
+if (!url) {
+  console.error('Usage: node scripts/browser-smoke.mjs <url> [--demo]');
+  process.exit(2);
+}
+
+const consoleErrors = [];
+let failures = 0;
+let browser = null;
+
+try {
+  browser = await puppeteer.launch({
+    executablePath: resolveChrome(),
+    headless: 'new',
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  });
+
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 900 });
+
+  page.on('console', (message) => {
+    if (message.type() !== 'error') {
+      return;
+    }
+    // In demo mode the API probe is expected to fail (that is what triggers
+    // the static fallback), so 404s for the API base are tolerated.
+    const location = message.location();
+    if (expectDemo && /Failed to load resource/.test(message.text())) {
+      const url = location && location.url ? location.url : '';
+      if (url.includes('/api/v1/')) {
+        return;
+      }
+    }
+    consoleErrors.push(message.text());
+  });
+  page.on('pageerror', (error) => {
+    consoleErrors.push(`pageerror: ${error.message}`);
+  });
+
+  await page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 });
+
+  // The React app must mount and render the chart canvas (guards the blank
+  // page regression from review item 1).
+  await page.waitForSelector('.chart canvas', { timeout: 15_000 });
+
+  // The header must render (proves React mounted, not just an empty div).
+  const headerText = await page.$eval('header h1', (el) => el.textContent);
+  if (!headerText || !headerText.includes('Prices vs Prediction Markets')) {
+    console.error(`Unexpected header text: ${JSON.stringify(headerText)}`);
+    failures += 1;
+  }
+
+  if (expectDemo) {
+    await page.waitForSelector('.demo-badge', { timeout: 15_000 });
+  }
+
+  // Give the chart a moment to finish drawing series before snapshotting.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+  if (consoleErrors.length > 0) {
+    console.error('Console errors detected:');
+    for (const error of consoleErrors) {
+      console.error(`  - ${error}`);
+    }
+    failures += 1;
+  }
+} catch (error) {
+  console.error(`Smoke test failed: ${error.message}`);
+  failures += 1;
+} finally {
+  if (browser) {
+    await browser.close();
+  }
+}
+
+if (failures > 0) {
+  console.error(`Browser smoke test FAILED (${failures} problem(s)).`);
+  process.exit(1);
+}
+
+console.log(`Browser smoke test passed for ${url}${expectDemo ? ' (demo)' : ''}.`);

@@ -1,7 +1,12 @@
 //! Configuration management for the trading bot.
 //!
 //! This module provides configuration types for multi-user, multi-account,
-//! and multi-strategy setups.
+//! and multi-strategy setups, plus environment/`.lenv` loading helpers built
+//! on the published [`lino-arguments`](https://docs.rs/lino-arguments) crate.
+
+mod env;
+
+pub use env::{auto_load_lenv, getenv, getenv_bool, getenv_decimal, getenv_int, getenv_u64};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};

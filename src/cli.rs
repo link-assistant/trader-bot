@@ -8,8 +8,8 @@
 //! 3. Configuration file (--config or TRADER_BOT_CONFIG)
 //! 4. Default values
 
+use crate::config::{auto_load_lenv, getenv, getenv_bool, getenv_u64};
 use crate::config::{AppConfig, ConfigError};
-use crate::lino_args::{auto_load_lenv, getenv, getenv_bool, getenv_u64};
 use clap::Parser;
 use std::path::PathBuf;
 use tracing::Level;
@@ -71,6 +71,53 @@ pub struct Cli {
     /// Run demo mode with simulated exchange.
     #[arg(long, default_value = "false")]
     pub demo: bool,
+
+    /// Run the monitoring web view: exchange prices vs prediction markets.
+    /// Serves the web view and refreshes data on an interval (issue #14).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR")]
+    pub monitor: bool,
+
+    /// Address the monitoring web view binds to.
+    #[arg(long, default_value = "127.0.0.1", env = "TRADER_BOT_MONITOR_BIND")]
+    pub monitor_bind: String,
+
+    /// Port the monitoring web view listens on.
+    #[arg(long, default_value = "3000", env = "TRADER_BOT_MONITOR_PORT")]
+    pub monitor_port: u16,
+
+    /// Refresh interval in seconds for the monitoring loop.
+    #[arg(long, env = "TRADER_BOT_MONITOR_INTERVAL")]
+    pub monitor_interval: Option<u64>,
+
+    /// Prediction venue for the monitoring web view: "simulated" or "manifold".
+    #[arg(long, default_value = "simulated", env = "TRADER_BOT_MONITOR_VENUE")]
+    pub monitor_venue: String,
+
+    /// Prediction market to monitor: a slug, optionally with an explicit
+    /// symbol (`slug=SYMBOL`, e.g. `bitcoin-price=BTC-USD`). Repeatable, or
+    /// comma-separated via TRADER_BOT_MONITOR_MARKET.
+    #[arg(
+        long,
+        value_name = "SLUG[=SYMBOL]",
+        env = "TRADER_BOT_MONITOR_MARKET",
+        value_delimiter = ','
+    )]
+    pub monitor_market: Vec<String>,
+
+    /// Enable CORS for the monitoring API (off by default).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR_CORS")]
+    pub monitor_cors: bool,
+
+    /// Use live Binance prices in the monitoring view (R5).
+    #[arg(long, default_value = "false", env = "TRADER_BOT_MONITOR_LIVE_PRICES")]
+    pub monitor_live_prices: bool,
+
+    /// Write a deterministic demo overview JSON to the given path and exit.
+    ///
+    /// Used to (re)generate `web/data/overview.json`, the static payload
+    /// served by the GitHub Pages demo.
+    #[arg(long, value_name = "PATH", env = "TRADER_BOT_MONITOR_EXPORT")]
+    pub monitor_export: Option<PathBuf>,
 }
 
 impl Cli {
@@ -83,7 +130,7 @@ impl Cli {
     pub fn parse_with_lenv() -> Self {
         // Auto-load lenv file first (before clap parses env vars)
         // This ensures lenv values are available as env vars for clap
-        let _ = auto_load_lenv();
+        auto_load_lenv();
 
         // Parse CLI with clap (will also use env vars)
         Self::parse()
@@ -199,6 +246,24 @@ pub struct RuntimeConfig {
     pub run_once: bool,
     /// Demo mode.
     pub demo: bool,
+    /// Monitoring web view mode.
+    pub monitor: bool,
+    /// Address the monitoring web view binds to.
+    pub monitor_bind: String,
+    /// Port the monitoring web view listens on.
+    pub monitor_port: u16,
+    /// Refresh interval in seconds for the monitoring loop.
+    pub monitor_interval: Option<u64>,
+    /// Prediction venue for the monitoring web view ("simulated" or "manifold").
+    pub monitor_venue: String,
+    /// Prediction markets to monitor (slugs, optionally `=SYMBOL`).
+    pub monitor_market: Vec<String>,
+    /// CORS enabled for the monitoring API.
+    pub monitor_cors: bool,
+    /// Live Binance prices enabled for the monitoring view.
+    pub monitor_live_prices: bool,
+    /// Path to write the demo overview JSON to (GitHub Pages demo data).
+    pub monitor_export: Option<PathBuf>,
     /// Application config from file.
     pub app_config: Option<AppConfig>,
 }
@@ -220,6 +285,15 @@ impl RuntimeConfig {
             order_delay: cli.order_delay,
             run_once: cli.run_once,
             demo: cli.demo,
+            monitor: cli.monitor,
+            monitor_bind: cli.monitor_bind,
+            monitor_port: cli.monitor_port,
+            monitor_interval: cli.monitor_interval,
+            monitor_venue: cli.monitor_venue,
+            monitor_market: cli.monitor_market,
+            monitor_cors: cli.monitor_cors,
+            monitor_live_prices: cli.monitor_live_prices,
+            monitor_export: cli.monitor_export,
             app_config,
         }
     }
@@ -231,7 +305,7 @@ impl RuntimeConfig {
     #[allow(clippy::match_same_arms)]
     pub fn from_env() -> Self {
         // Auto-load lenv
-        let _ = auto_load_lenv();
+        auto_load_lenv();
 
         let log_level = match getenv("TRADER_BOT_LOG_LEVEL", "info")
             .to_lowercase()
@@ -272,6 +346,38 @@ impl RuntimeConfig {
             },
             run_once: getenv_bool("TRADER_BOT_RUN_ONCE", false),
             demo: false,
+            monitor: getenv_bool("TRADER_BOT_MONITOR", false),
+            monitor_bind: getenv("TRADER_BOT_MONITOR_BIND", "127.0.0.1"),
+            monitor_port: std::env::var("TRADER_BOT_MONITOR_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3000),
+            monitor_interval: {
+                let v = getenv_u64("TRADER_BOT_MONITOR_INTERVAL", 0);
+                if v > 0 {
+                    Some(v)
+                } else {
+                    None
+                }
+            },
+            monitor_venue: getenv("TRADER_BOT_MONITOR_VENUE", "simulated"),
+            monitor_market: {
+                let raw = getenv("TRADER_BOT_MONITOR_MARKET", "");
+                if raw.is_empty() {
+                    Vec::new()
+                } else {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }
+            },
+            monitor_cors: getenv_bool("TRADER_BOT_MONITOR_CORS", false),
+            monitor_live_prices: getenv_bool("TRADER_BOT_MONITOR_LIVE_PRICES", false),
+            monitor_export: std::env::var("TRADER_BOT_MONITOR_EXPORT")
+                .ok()
+                .map(PathBuf::from),
             app_config: None,
         }
     }
