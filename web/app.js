@@ -18,12 +18,19 @@ const DEFAULT_API_BASE = 'api/v1';
 const DEMO_DATA_URL = 'data/overview.json';
 // IndexedDB key for the last good overview payload (web/cache.js).
 const OVERVIEW_CACHE_KEY = 'overview';
-// Stripe column grid: columns are spaced exactly at the price series' bar
-// interval so the heatmap plugin tiles them into continuous horizontal
-// stripes (mismatched spacing renders as separated vertical strips). The
-// cap keeps the column count bounded when the price interval is very small.
-const MAX_STRIPE_COLUMNS = 3000;
+// Shared time grid for the chart. The price line and the stripe columns are
+// bucketed onto the same timestamps (one logical bar per unique time), and
+// the column count is capped so `fitContent()` keeps every bar on screen:
+// lightweight-charts shows at most ~2 bars per pixel of time scale, and
+// beyond that the left edge — the price line — is clipped out of the
+// viewport. `DEFAULT_BAR_SECONDS` is the finest resolution the grid uses.
+const MAX_STRIPE_COLUMNS = 1000;
 const DEFAULT_BAR_SECONDS = 300;
+// Conservative bar budget for the viewport-aware grid: ~0.5px per bar is the
+// time scale's minimum spacing; the offset covers the right price scale and
+// margins.
+const MIN_BAR_PIXELS = 0.55;
+const TIME_SCALE_OFFSET_PIXELS = 120;
 // Stripe alpha ramp: equal steps from the first visible level up to the
 // maximum (0.45 — twice as transparent as the old 0.90 cap so the amber
 // price line stays readable over the stripes). The fully transparent (0)
@@ -225,27 +232,85 @@ function resampleBands(entries) {
 }
 
 /**
+ * Computes the shared time-grid step (seconds) for price buckets and stripe
+ * columns.
+ *
+ * lightweight-charts assigns one logical bar per unique timestamp and
+ * `fitContent()` can only show a bounded number of them (~2 bars per pixel of
+ * time scale); beyond that the left edge — where the price line lives — is
+ * clipped out of the viewport. The step is therefore chosen so the whole span
+ * (price history through the prediction horizon) fits the bar budget for the
+ * current container width, never finer than `DEFAULT_BAR_SECONDS`.
+ */
+function computeGridStep(times, containerWidth) {
+  if (times.length === 0) {
+    return DEFAULT_BAR_SECONDS;
+  }
+  let start = Infinity;
+  let end = -Infinity;
+  for (const time of times) {
+    if (time < start) start = time;
+    if (time > end) end = time;
+  }
+  if (!(end > start)) {
+    return DEFAULT_BAR_SECONDS;
+  }
+  const width = containerWidth > 0 ? containerWidth : 1000;
+  const maxBars = Math.max(
+    250,
+    Math.min(MAX_STRIPE_COLUMNS, Math.floor((width - TIME_SCALE_OFFSET_PIXELS) / MIN_BAR_PIXELS)),
+  );
+  return Math.max(DEFAULT_BAR_SECONDS, Math.ceil((end - start) / maxBars));
+}
+
+/**
+ * Buckets price history onto the shared time grid.
+ *
+ * Buckets are epoch-aligned (`floor(time / step) * step`) so they land on the
+ * exact timestamps of the stripe columns; each bucket keeps the last price
+ * seen in it (history is time-ordered). The raw latest point is kept at its
+ * exact time so the line ends at the freshest price.
+ */
+function bucketPoints(points, step) {
+  if (points.length === 0) {
+    return [];
+  }
+  const buckets = new Map();
+  for (const point of points) {
+    buckets.set(Math.floor(point.time / step) * step, point.value);
+  }
+  const bucketed = [];
+  for (const [time, value] of buckets) {
+    bucketed.push({ time, value });
+  }
+  const latest = points[points.length - 1];
+  const last = bucketed[bucketed.length - 1];
+  if (!last || last.time !== latest.time) {
+    bucketed.push({ time: latest.time, value: latest.value });
+  }
+  return bucketed;
+}
+
+/**
  * Densifies band snapshots into a continuous stripe field.
  *
- * Columns are spaced at the price series' bar interval (`priceStep`) so the
- * heatmap plugin tiles them into contiguous columns; interpolating between
- * snapshots — and extending the last snapshot to the prediction markets'
- * resolution horizon — keeps the stripes reading as horizontal bands.
+ * Columns sit on the epoch-aligned shared grid (`step` seconds apart, the same
+ * timestamps as the price buckets) so the heatmap plugin tiles them into
+ * contiguous columns; interpolating between snapshots — and extending the
+ * last snapshot to the prediction markets' resolution horizon — keeps the
+ * stripes reading as horizontal bands.
  */
-function densifyStripes(entries, horizon, priceStep) {
+function densifyStripes(entries, horizon, step) {
   if (entries.length === 0) {
     return [];
   }
-  const start = entries[0].time;
+  const start = Math.floor(entries[0].time / step) * step;
   const end = Math.max(entries[entries.length - 1].time, horizon ?? 0);
-  const span = Math.max(1, end - start);
-  const step = Math.max(priceStep, Math.floor(span / MAX_STRIPE_COLUMNS));
 
   const columns = [];
-  for (let time = start; time < end; time += step) {
+  for (let time = start; time <= end; time += step) {
     columns.push({ time, bands: interpolateBands(entries, time) });
   }
-  columns.push({ time: end, bands: interpolateBands(entries, end) });
 
   return columns.map((column) => ({
     time: column.time,
@@ -346,18 +411,31 @@ function createChartView(container) {
 
   let overlayLines = [];
   let lastSymbol = null;
+  let lastPricePoints = [];
+  let lastStripeColumns = 0;
+
+  // Debug hook for the browser smoke test (CI): reports what the chart
+  // actually renders — the visible range and the latest rendered price point
+  // — so the "price inside the viewport" assertion is tied to the rendered
+  // chart rather than the API payload.
+  window.__monitorDebug = {
+    visibleRange: () => chart.timeScale().getVisibleRange(),
+    latestPriceTime: () =>
+      lastPricePoints.length > 0 ? lastPricePoints[lastPricePoints.length - 1].time : null,
+    pricePointCount: () => lastPricePoints.length,
+    stripeColumnCount: () => lastStripeColumns,
+  };
 
   return {
     update(data, symbol) {
-      // Exchange price history.
+      // Exchange price history (raw, one point per recorded price).
       const history = (data.history && data.history[symbol]) || [];
-      const points = history
+      const rawPoints = history
         .map((point) => ({
           time: toTime(point.updated_at),
           value: money(point.last_price),
         }))
         .filter((point) => point.value !== null && point.time !== null);
-      priceSeries.setData(points);
 
       // Prediction-market resolution horizon (R3): the stripes and the dashed
       // projection extend to the latest market close time.
@@ -378,17 +456,27 @@ function createChartView(container) {
         .filter((entry) => entry.time !== null && entry.bands.length > 0)
         .sort((a, b) => a.time - b.time);
 
-      // Resample onto a shared price grid so every column has identical,
-      // equal-width bands (clean horizontal stripes), and space the columns
-      // at the price series' bar interval so the heatmap tiles continuously.
-      let priceStep = DEFAULT_BAR_SECONDS;
-      if (points.length > 1) {
-        const averageDelta = (points[points.length - 1].time - points[0].time) / (points.length - 1);
-        if (averageDelta > 0) {
-          priceStep = Math.round(averageDelta);
-        }
+      // Shared time grid: price buckets and stripe columns land on the same
+      // timestamps and the total bar count fits the viewport, so the price
+      // line stays on screen after fitContent() — fine price samples next to
+      // coarse stripe columns used to push it out of the visible range.
+      const gridTimes = rawPoints.map((point) => point.time);
+      for (const entry of bandEntries) {
+        gridTimes.push(entry.time);
       }
-      const stripes = densifyStripes(resampleBands(bandEntries), horizon, priceStep);
+      if (horizon !== null) {
+        gridTimes.push(horizon);
+      }
+      const step = computeGridStep(gridTimes, container.clientWidth);
+
+      // Bucket the price history onto the grid; the raw latest point keeps
+      // its exact time so the line ends at the freshest price.
+      const points = bucketPoints(rawPoints, step);
+      priceSeries.setData(points);
+      lastPricePoints = points;
+
+      const stripes = densifyStripes(resampleBands(bandEntries), horizon, step);
+      lastStripeColumns = stripes.length;
       let maxAmount = 0.01;
       for (const column of stripes) {
         for (const cell of column.cells) {

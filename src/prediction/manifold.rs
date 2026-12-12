@@ -264,11 +264,11 @@ impl PredictionMarketProvider for ManifoldProvider {
         for chunk in market_ids.chunks(MAX_PROBS_BATCH) {
             let url = format!("{}/market-probs", self.base_url);
             let mut request = self.client.get(url);
-            for id in chunk {
-                // Manifold expects repeated `ids` query parameters; a
-                // comma-joined value is rejected with HTTP 400.
-                request = request.query(&[("ids", id.as_str())]);
-            }
+            // Manifold expects `ids[]` query parameters: a single bare `ids`
+            // scalar is rejected with HTTP 400 ("Expected array, received
+            // string"), while repeated `ids[]` works for one or many ids.
+            let params: Vec<(&str, &str)> = chunk.iter().map(|id| ("ids[]", id.as_str())).collect();
+            request = request.query(&params);
             let response = request.send().await?.error_for_status()?;
             // Response shape: {"<id>": {"prob": 0.28}, ...}
             let values: HashMap<String, ManifoldProb> = response.json().await?;
@@ -408,18 +408,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probabilities_use_repeated_ids_and_parse_prob_objects() {
-        // Records the raw query so we can assert ids arrive as repeated
-        // parameters (Manifold rejects comma-joined ids with HTTP 400).
+    async fn probabilities_use_ids_array_params_and_parse_prob_objects() {
+        // Records the raw query so we can assert ids arrive as `ids[]`
+        // parameters: Manifold rejects a bare `ids` scalar (and comma-joined
+        // values) with HTTP 400, even for a single id.
         let app = axum::Router::new().route(
             "/market-probs",
             axum::routing::get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
                 let query = query.unwrap_or_default();
-                let ids: Vec<String> = query
-                    .split('&')
-                    .filter_map(|pair| pair.strip_prefix("ids=").map(str::to_string))
-                    .collect();
-                if ids.iter().any(|id| id.contains(',')) {
+                let mut ids: Vec<String> = Vec::new();
+                let mut rejected = false;
+                for pair in query.split('&') {
+                    // reqwest percent-encodes the brackets in `ids[]`.
+                    if let Some(id) =
+                        pair.strip_prefix("ids%5B%5D=").or(pair.strip_prefix("ids[]="))
+                    {
+                        ids.push(id.to_string());
+                    } else if pair.starts_with("ids=") {
+                        rejected = true;
+                    }
+                }
+                if rejected || ids.iter().any(|id| id.contains(',')) {
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -452,6 +461,14 @@ mod tests {
         assert_eq!(probs.len(), 2);
         assert!((probs["9lOnq0ANlR"] - 0.28).abs() < f64::EPSILON);
         assert!((probs["0Nh2qNNuNR"] - 0.28).abs() < f64::EPSILON);
+
+        // A single id must work too (a bare scalar is a 400 on the real API).
+        let single = provider
+            .get_probabilities(&["9lOnq0ANlR".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert!((single["9lOnq0ANlR"] - 0.28).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

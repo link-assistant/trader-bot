@@ -42,10 +42,13 @@ const EXCHANGE_ADAPTERS = [
   {
     id: 'binance',
     name: 'Binance',
-    url: (symbol) =>
-      `wss://stream.binance.com:9443/ws/${baseAsset(symbol).toLowerCase()}${quoteAsset(
-        symbol,
-      ).toLowerCase()}@trade`,
+    // Binance has no BTC-USD spot stream — the USDT pair is the liquid
+    // equivalent (`btcusd@trade` receives almost no traffic).
+    url: (symbol) => {
+      const quote = quoteAsset(symbol).toUpperCase();
+      const pair = quote === 'USD' ? 'USDT' : quote;
+      return `wss://stream.binance.com:9443/ws/${baseAsset(symbol).toLowerCase()}${pair.toLowerCase()}@trade`;
+    },
     parse: (data) => {
       try {
         const frame = JSON.parse(data);
@@ -60,13 +63,22 @@ const EXCHANGE_ADAPTERS = [
     name: 'Kraken',
     url: () => 'wss://ws.kraken.com',
     subscribe: (ws, symbol) => {
-      ws.send(JSON.stringify({ event: 'subscribe', pair: symbol }));
+      // Kraken requires the pair as an array (a scalar is rejected with
+      // "Pair field must be an array") and spells it with a slash.
+      ws.send(
+        JSON.stringify({
+          event: 'subscribe',
+          pair: [symbol.replace('-', '/')],
+          subscription: { name: 'ticker' },
+        }),
+      );
     },
     parse: (data) => {
       try {
         const frame = JSON.parse(data);
-        // Ticker frames are [channelId, payload, "ticker", meta]; heartbeats
-        // are plain objects and carry no price.
+        // Ticker frames are [channelId, payload, "ticker", meta] where the
+        // close price is `payload.c[0]`; heartbeats are plain objects and
+        // carry no price.
         if (Array.isArray(frame) && frame[2] === 'ticker') {
           return parseNumber(frame[1]?.c?.[0]);
         }
@@ -92,7 +104,9 @@ const EXCHANGE_ADAPTERS = [
     parse: (data) => {
       try {
         const frame = JSON.parse(data);
-        if (frame.type === 'matches') {
+        // The matches channel delivers `match` and `last_match` frames
+        // (there is no plural `matches` frame type).
+        if (frame.type === 'match' || frame.type === 'last_match') {
           return parseNumber(frame.price);
         }
         return null;
@@ -117,10 +131,19 @@ const EXCHANGE_ADAPTERS = [
     parse: (data) => {
       try {
         const frame = JSON.parse(data);
-        // Trade entries are [tradeId, price, count, amount]; the subscription
-        // confirmation is [subId, "tbu"] and notifications are objects.
-        if (Array.isArray(frame) && typeof frame[0] === 'number' && frame.length >= 4) {
-          return parseNumber(frame[1]);
+        // Trades arrive batched: [channelId, [[tradeId, msn, amount, price],
+        // ...]]; a lone trade is [channelId, tradeId, amount, price]. The
+        // subscription confirmation is [subId, "tbu"] and heartbeats are
+        // [channelId, "hb"] — neither carries a price.
+        if (!Array.isArray(frame) || typeof frame[0] !== 'number') {
+          return null;
+        }
+        if (Array.isArray(frame[1])) {
+          const last = frame[1][frame[1].length - 1];
+          return Array.isArray(last) ? parseNumber(last[3]) : null;
+        }
+        if (typeof frame[1] === 'number' && frame.length >= 4) {
+          return parseNumber(frame[3]);
         }
         return null;
       } catch {
@@ -131,6 +154,9 @@ const EXCHANGE_ADAPTERS = [
 ];
 
 // One venue connection with throttled price updates and capped backoff.
+// Status lifecycle: connecting → connected (socket open, no price yet) →
+// live (prices flowing); error on handshake/close failures. An open socket
+// is not "live" until the venue actually delivers prices.
 class ExchangeStream {
   constructor(adapter, symbol, onUpdate) {
     this.adapter = adapter;
@@ -143,6 +169,7 @@ class ExchangeStream {
     this.flushTimer = null;
     this.lastFlushAt = 0;
     this.pending = null;
+    this.lastPrice = null;
   }
 
   start() {
@@ -171,6 +198,8 @@ class ExchangeStream {
       if (this.adapter.subscribe) {
         this.adapter.subscribe(ws, this.symbol);
       }
+      // Socket is up, but the venue has not delivered a price yet.
+      this.setStatus('connected', null, null);
     };
     ws.onmessage = (event) => {
       if (this.stopped) {
@@ -228,7 +257,16 @@ class ExchangeStream {
   }
 
   setStatus(status, price, message) {
-    this.onUpdate(this.adapter.id, { status, price, message, at: Date.now() });
+    if (price !== null && price !== undefined) {
+      this.lastPrice = price;
+    }
+    this.onUpdate(this.adapter.id, {
+      status,
+      // Keep showing the last price across status changes (reconnects).
+      price: price !== null && price !== undefined ? price : this.lastPrice,
+      message,
+      at: Date.now(),
+    });
   }
 
   scheduleReconnect() {
@@ -308,6 +346,11 @@ function statusCell(state) {
   }
   if (state.status === 'live') {
     return html`<td class="ok">live</td>`;
+  }
+  if (state.status === 'connected') {
+    return html`<td class="muted" title="Socket open, waiting for the first price">
+      connected…
+    </td>`;
   }
   if (state.status === 'connecting') {
     return html`<td class="muted">connecting…</td>`;

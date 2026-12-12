@@ -199,10 +199,11 @@ jobs:
 
   # === BROWSER SMOKE ===
   # Loads the monitoring web view in headless Chrome (preinstalled on
-  # ubuntu-latest runners) and asserts the chart canvas renders and no
-  # console errors occur — guards the blank-page regression from review.
-  # Runs twice: against the live Rust server, and against the static demo
-  # payload served from web/ (the GitHub Pages scenario).
+  # ubuntu-latest runners) and asserts the chart canvas renders, no console
+  # errors occur, and the latest price is inside the visible range — guards
+  # the blank-page and clipped-price-line regressions from review. Runs
+  # twice: against the live Rust server in live-prices mode, and against the
+  # static demo payload served from web/ (the GitHub Pages scenario).
   browser-smoke:
     name: Browser Smoke Test
     runs-on: ubuntu-latest
@@ -245,7 +246,7 @@ jobs:
 
       - name: Smoke live monitoring server
         run: |
-          ./target/debug/trader-bot --monitor --monitor-bind 127.0.0.1 --monitor-port 8788 --monitor-interval 2 &
+          ./target/debug/trader-bot --monitor --monitor-live-prices --monitor-bind 127.0.0.1 --monitor-port 8788 --monitor-interval 2 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
           for _ in $(seq 1 30); do

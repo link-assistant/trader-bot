@@ -265,8 +265,14 @@ impl MonitoringState {
         *self.updated_at.write().await = Some(to_millis(time));
     }
 
-    /// Records a price point: updates the latest price and appends to the
-    /// per-symbol time series.
+    /// Records a price point: updates the latest price and upserts it into
+    /// the per-symbol time series.
+    ///
+    /// A point whose timestamp matches an existing one replaces it instead of
+    /// appending: one refresh cycle can record the same symbol twice at the
+    /// same millisecond (live tickers and exchange market data share the
+    /// refresh timestamp), and duplicate timestamps break the chart's time
+    /// scale (lightweight-charts throws "Value is null").
     pub async fn record_price(&self, mut point: PricePoint) {
         point.updated_at = to_millis(point.updated_at);
         self.prices
@@ -275,10 +281,17 @@ impl MonitoringState {
             .insert(point.symbol.clone(), point.clone());
         let mut series = self.history.write().await;
         let points = series.entry(point.symbol.clone()).or_default();
-        points.push(point);
-        if points.len() > MAX_PRICE_POINTS_PER_SYMBOL {
-            let overflow = points.len() - MAX_PRICE_POINTS_PER_SYMBOL;
-            points.drain(0..overflow);
+        if let Some(index) = points
+            .iter()
+            .position(|existing| existing.updated_at == point.updated_at)
+        {
+            points[index] = point;
+        } else {
+            points.push(point);
+            if points.len() > MAX_PRICE_POINTS_PER_SYMBOL {
+                let overflow = points.len() - MAX_PRICE_POINTS_PER_SYMBOL;
+                points.drain(0..overflow);
+            }
         }
         self.touch().await;
     }
@@ -539,10 +552,15 @@ mod tests {
     #[tokio::test]
     async fn prices_are_stored_and_listed() {
         let state = MonitoringState::new();
-        state.record_price(price_point("BTC-USD", 50_000)).await;
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut first = price_point("BTC-USD", 50_000);
+        first.updated_at = base;
+        state.record_price(first).await;
         state.record_price(price_point("AAPL", 150)).await;
-        // Overwrite updates the latest price in place.
-        state.record_price(price_point("BTC-USD", 51_000)).await;
+        // A later timestamp appends a new point; the latest price updates.
+        let mut second = price_point("BTC-USD", 51_000);
+        second.updated_at = base + chrono::Duration::seconds(1);
+        state.record_price(second).await;
 
         let prices = state.prices().await;
         assert_eq!(prices.len(), 2);
@@ -552,6 +570,25 @@ mod tests {
         let history = state.price_history("BTC-USD").await;
         assert_eq!(history.len(), 2);
         assert!(state.updated_at().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn duplicate_timestamps_replace_instead_of_appending() {
+        // A refresh cycle can record the same symbol twice at the same
+        // millisecond (live tickers + exchange market data); the second
+        // point must replace the first, not append a duplicate timestamp.
+        let state = MonitoringState::new();
+        let mut point = price_point("BTC-USD", 50_000);
+        state.record_price(point.clone()).await;
+        point.last_price = Money::new(rust_decimal::Decimal::from(51_000), "USD");
+        state.record_price(point).await;
+
+        let history = state.price_history("BTC-USD").await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].last_price.amount(),
+            rust_decimal::Decimal::from(51_000)
+        );
     }
 
     #[tokio::test]

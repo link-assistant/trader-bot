@@ -852,6 +852,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_price_history_timestamps_stay_unique() {
+        let (exchange, provider) = setup().await;
+        let state = Arc::new(MonitoringState::new());
+        let (base_url, _hits) = spawn_counting_ticker_fixture(usize::MAX).await;
+        let mut runner = MonitoringRunner::new(
+            Arc::clone(&exchange),
+            Arc::clone(&provider),
+            Arc::clone(&state),
+            vec!["BTC-USD".to_string()],
+            vec![("btc-50k".to_string(), "BTC-USD".to_string())],
+            Duration::from_secs(1),
+        )
+        .with_live_prices(Arc::new(BinancePriceProvider::with_base_url(base_url)))
+        .with_price_cache(Duration::from_secs(60));
+
+        // The second refresh serves the cached batch, so the live ticker and
+        // the exchange market data are recorded in the same refresh cycle —
+        // the exact path that produced duplicate timestamps on the live
+        // server (LWC "Value is null").
+        runner.refresh_once().await;
+        runner.refresh_once().await;
+
+        let history = state.price_history("BTC-USD").await;
+        assert!(!history.is_empty(), "live-prices mode must record history");
+        let mut seen = std::collections::HashSet::new();
+        for point in &history {
+            assert!(
+                seen.insert(point.updated_at),
+                "duplicate timestamp {} in live-prices history",
+                point.updated_at
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn price_cache_serves_stale_batch_when_feed_fails() {
         let (exchange, provider) = setup().await;
         let state = Arc::new(MonitoringState::new());

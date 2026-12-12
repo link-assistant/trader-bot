@@ -145,7 +145,14 @@ WS reconnect logic must be tested on Windows too).
 - [x] Implementation in the same PR as the docs (review request): R1–R6 delivered
   (web view, likelihood stripes, dashed projection to resolution horizon, R4
   p10/p90 overlays, R5 live Binance prices + Manifold venue, R6 bot monitoring
-  panels + chart markers) plus metrics/health monitoring systems — **this PR**
+  panels + chart markers) plus metrics/health monitoring systems — **this PR**.
+  Re-review findings were verified against the live server and fixed: the price
+  line and its overlays stay inside the viewport (price history and stripe
+  columns share one time-bucket grid), `--monitor-live-prices` history is
+  deduplicated per timestamp, Manifold probabilities use `ids[]` batch params,
+  and the browser stream adapters parse the venues' real frames (Binance USDT
+  trade stream, Kraken array-pair ticker, Coinbase `match`/`last_match`,
+  Bitfinex batched trades).
 
 ## 6. PR logistics for this documentation + implementation PR
 

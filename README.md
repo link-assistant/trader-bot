@@ -278,9 +278,11 @@ markets (issue #14):
 # Simulated venues — fully offline, good for local development and CI
 trader-bot --monitor --monitor-interval 5
 
-# Live Manifold prediction markets (symbol inferred from the slug)
+# Live Manifold prediction markets (symbol inferred from the slug; the
+# slugs below are real markets — see https://manifold.markets)
 trader-bot --monitor --monitor-venue manifold \
-  --monitor-market bitcoin-price-2026 --monitor-market ethereum-above-9000
+  --monitor-market bitcoin-above-55k-before-the-end-of \
+  --monitor-market will-ethereum-reach-3000-before-eoy
 
 # Live Binance prices alongside simulated prediction markets
 trader-bot --monitor --monitor-live-prices

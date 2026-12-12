@@ -7,7 +7,9 @@
  * browser) and asserts that:
  *   - the chart canvas renders,
  *   - the React app mounts (no blank page),
- *   - no uncaught console errors occur.
+ *   - no uncaught console errors occur,
+ *   - the latest price point is inside the chart's visible range (via the
+ *     window.__monitorDebug hook, which reports what the chart renders).
  *
  * Usage:
  *   node scripts/browser-smoke.mjs <url> [--demo]
@@ -114,8 +116,47 @@ try {
     await page.waitForSelector('.demo-badge', { timeout: 15_000 });
   }
 
-  // Give the chart a moment to finish drawing series before snapshotting.
+  // Give the chart a moment to finish drawing series (fitContent settles
+  // asynchronously after the first layout) before snapshotting.
   await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+  // Blocker regression guard: the latest price must be inside the viewport.
+  // The debug hook reports what the chart actually renders (visible range +
+  // latest rendered price point), so the assertion is tied to the rendered
+  // chart rather than the API payload.
+  const chartState = await page.evaluate(() => {
+    const debug = window.__monitorDebug;
+    if (!debug) {
+      return null;
+    }
+    return {
+      visible: debug.visibleRange(),
+      latestPriceTime: debug.latestPriceTime(),
+      pricePointCount: debug.pricePointCount(),
+      stripeColumnCount: debug.stripeColumnCount(),
+    };
+  });
+  if (!chartState) {
+    console.error('window.__monitorDebug hook is missing');
+    failures += 1;
+  } else if (chartState.pricePointCount === 0) {
+    console.error('price series rendered no points');
+    failures += 1;
+  } else if (chartState.latestPriceTime === null || chartState.visible === null) {
+    console.error('chart reports no visible range or no latest price point');
+    failures += 1;
+  } else if (
+    chartState.latestPriceTime < chartState.visible.from ||
+    chartState.latestPriceTime > chartState.visible.to
+  ) {
+    const iso = (time) => new Date(time * 1000).toISOString();
+    console.error(
+      `latest price ${iso(chartState.latestPriceTime)} is outside the visible range ` +
+        `[${iso(chartState.visible.from)} .. ${iso(chartState.visible.to)}] ` +
+        `(${chartState.pricePointCount} price points, ${chartState.stripeColumnCount} stripe columns)`,
+    );
+    failures += 1;
+  }
 
   if (consoleErrors.length > 0) {
     console.error('Console errors detected:');
