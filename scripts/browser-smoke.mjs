@@ -8,8 +8,10 @@
  *   - the chart canvas renders,
  *   - the React app mounts (no blank page),
  *   - no uncaught console errors occur,
- *   - the latest price point is inside the chart's visible range (via the
- *     window.__monitorDebug hook, which reports what the chart renders).
+ *   - the first and latest price points are inside the chart's visible range
+ *     (via the window.__monitorDebug hook, which reports what the chart
+ *     renders — both ends, because the guarded regression clipped the left
+ *     edge).
  *
  * Usage:
  *   node scripts/browser-smoke.mjs <url> [--demo]
@@ -133,10 +135,12 @@ try {
     .catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 1_500));
 
-  // Blocker regression guard: the latest price must be inside the viewport.
-  // The debug hook reports what the chart actually renders (visible range +
-  // latest rendered price point), so the assertion is tied to the rendered
-  // chart rather than the API payload.
+  // Blocker regression guard: the whole rendered price line must be inside
+  // the viewport — both ends, because the regression this guards against
+  // clipped the left edge (fine-grained price points next to thousands of
+  // stripe columns pushed the price data out of fitContent's range). The
+  // debug hook reports what the chart actually renders, so the assertion is
+  // tied to the rendered chart rather than the API payload.
   const chartState = await page.evaluate(() => {
     const debug = window.__monitorDebug;
     if (!debug) {
@@ -144,6 +148,7 @@ try {
     }
     return {
       visible: debug.visibleRange(),
+      firstPriceTime: debug.firstPriceTime(),
       latestPriceTime: debug.latestPriceTime(),
       pricePointCount: debug.pricePointCount(),
       stripeColumnCount: debug.stripeColumnCount(),
@@ -158,17 +163,27 @@ try {
   } else if (chartState.latestPriceTime === null || chartState.visible === null) {
     console.error('chart reports no visible range or no latest price point');
     failures += 1;
-  } else if (
-    chartState.latestPriceTime < chartState.visible.from ||
-    chartState.latestPriceTime > chartState.visible.to
-  ) {
+  } else {
     const iso = (time) => new Date(time * 1000).toISOString();
-    console.error(
-      `latest price ${iso(chartState.latestPriceTime)} is outside the visible range ` +
-        `[${iso(chartState.visible.from)} .. ${iso(chartState.visible.to)}] ` +
-        `(${chartState.pricePointCount} price points, ${chartState.stripeColumnCount} stripe columns)`,
-    );
-    failures += 1;
+    const outside = (label, time) =>
+      time < chartState.visible.from || time > chartState.visible.to
+        ? `${label} ${iso(time)} is outside the visible range ` +
+          `[${iso(chartState.visible.from)} .. ${iso(chartState.visible.to)}]`
+        : null;
+    const problems = [
+      outside('first price', chartState.firstPriceTime),
+      outside('latest price', chartState.latestPriceTime),
+    ].filter((problem) => problem !== null);
+    if (problems.length > 0) {
+      for (const problem of problems) {
+        console.error(problem);
+      }
+      console.error(
+        `(${chartState.pricePointCount} price points, ` +
+          `${chartState.stripeColumnCount} stripe columns)`,
+      );
+      failures += 1;
+    }
   }
 
   if (consoleErrors.length > 0) {

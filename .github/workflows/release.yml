@@ -205,10 +205,11 @@ jobs:
   # === BROWSER SMOKE ===
   # Loads the monitoring web view in headless Chrome (preinstalled on
   # ubuntu-latest runners) and asserts the chart canvas renders, no console
-  # errors occur, and the latest price is inside the visible range — guards
-  # the blank-page and clipped-price-line regressions from review. Runs
-  # twice: against the live Rust server in live-prices mode, and against the
-  # static demo payload served from web/ (the GitHub Pages scenario).
+  # errors occur, and the rendered price line (first and last points) is
+  # inside the visible range — guards the blank-page and clipped-price-line
+  # regressions from review. Runs twice: against the live Rust server in
+  # live-prices mode, and against the static demo payload served from web/
+  # (the GitHub Pages scenario).
   browser-smoke:
     name: Browser Smoke Test
     runs-on: ubuntu-latest

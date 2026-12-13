@@ -416,11 +416,13 @@ function createChartView(container) {
   let lastStripeColumns = 0;
 
   // Debug hook for the browser smoke test (CI): reports what the chart
-  // actually renders — the visible range and the latest rendered price point
-  // — so the "price inside the viewport" assertion is tied to the rendered
-  // chart rather than the API payload.
+  // actually renders — the visible range and the first/last rendered price
+  // points — so the "price inside the viewport" assertion is tied to the
+  // rendered chart rather than the API payload. Both ends are reported
+  // because the regression this guards against clipped the left edge.
   window.__monitorDebug = {
     visibleRange: () => chart.timeScale().getVisibleRange(),
+    firstPriceTime: () => (lastPricePoints.length > 0 ? lastPricePoints[0].time : null),
     latestPriceTime: () =>
       lastPricePoints.length > 0 ? lastPricePoints[lastPricePoints.length - 1].time : null,
     pricePointCount: () => lastPricePoints.length,
