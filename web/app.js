@@ -295,14 +295,20 @@ function computeGridStep(times, containerWidth) {
  * timestamps of the stripe columns; each bucket keeps the last price seen in
  * it. The raw latest point is kept at its exact time so the line ends at the
  * freshest price.
+ *
+ * Bucket times are clamped to the earliest raw point: epoch alignment can
+ * floor the first bucket up to a full step *before* the first real price,
+ * which would render the line starting before any data existed (and outside
+ * the chart's viewport).
  */
 function bucketPoints(points, step) {
   if (points.length === 0) {
     return [];
   }
+  const firstTime = points[0].time;
   const buckets = new Map();
   for (const point of points) {
-    buckets.set(Math.floor(point.time / step) * step, point.value);
+    buckets.set(Math.max(Math.floor(point.time / step) * step, firstTime), point.value);
   }
   const bucketed = [];
   for (const [time, value] of buckets) {
@@ -469,6 +475,32 @@ function createChartView(container) {
   let lastSymbol = null;
   let lastPricePoints = [];
   let lastStripeColumns = 0;
+  let lastHorizon = null;
+  // Explicit viewport control: Lightweight Charts recalculates the time scale
+  // whenever series data changes (setData / update), which can slide the
+  // visible range off the rendered price line without any user input (the
+  // browser-smoke regression guard caught exactly that). Until the user
+  // interacts, keep the viewport covering the full data range; afterwards,
+  // respect their zoom and pan.
+  let userInteracted = false;
+  const markInteracted = () => {
+    userInteracted = true;
+  };
+  container.addEventListener('wheel', markInteracted, { passive: true });
+  container.addEventListener('pointerdown', markInteracted);
+  container.addEventListener('touchstart', markInteracted, { passive: true });
+
+  function ensureViewCoversData() {
+    if (userInteracted || lastPricePoints.length === 0) {
+      return;
+    }
+    const from = lastPricePoints[0].time;
+    const to = Math.max(lastPricePoints[lastPricePoints.length - 1].time, lastHorizon ?? 0);
+    const visible = chart.timeScale().getVisibleRange();
+    if (!visible || visible.from > from || visible.to < to) {
+      chart.timeScale().setVisibleRange({ from, to });
+    }
+  }
 
   // Debug hook for the browser smoke test (CI): reports what the chart
   // actually renders — the visible range and the first/last rendered price
@@ -631,6 +663,8 @@ function createChartView(container) {
         chart.timeScale().fitContent();
         lastSymbol = symbol;
       }
+      lastHorizon = horizon;
+      ensureViewCoversData();
     },
     // Real-time exchange ticks (REQ-017): append/update the latest price bar
     // from a WebSocket feed between polling refreshes. Only ticks for the
@@ -641,8 +675,14 @@ function createChartView(container) {
         return;
       }
       priceSeries.update({ time: Math.floor(Date.now() / 1000), value: price });
+      // Live ticks extend the series beyond the last bucket; keep the viewport
+      // covering the data until the user takes over.
+      ensureViewCoversData();
     },
     remove() {
+      container.removeEventListener('wheel', markInteracted);
+      container.removeEventListener('pointerdown', markInteracted);
+      container.removeEventListener('touchstart', markInteracted);
       chart.remove();
     },
   };
