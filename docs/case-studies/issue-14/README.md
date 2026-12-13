@@ -19,6 +19,7 @@ requirement, including a survey of known existing components/libraries.
 | [03-research.md](03-research.md) | Online research findings: prediction-market APIs (Polymarket, Kalshi, Manifold, PredictIt), crypto exchange real-time feeds (Binance), TradingView charting capabilities, React ecosystem, and monitoring stacks — with sources and fetch dates. |
 | [04-solutions.md](04-solutions.md) | Proposed solution and solution plan for each requirement, mapping candidates onto existing repository components (`ExchangeProvider`, `domain`, `strategy`, `simulator`) and surveying existing libraries. |
 | [05-implementation-plan.md](05-implementation-plan.md) | Phased implementation roadmap, testing strategy, CI/CD impact analysis, and risks. |
+| [requirements/](requirements/README.md) | **Granular delivery tracking** (REQ-001…REQ-033): atomic requirements, acceptance criteria, evidence, dependencies, history, decisions, and open issues. This is the status source of truth. |
 
 ## Executive summary
 
