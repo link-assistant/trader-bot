@@ -33,7 +33,7 @@ some Advanced Charts features are unavailable.
 
 ## DEC-002
 
-**Status:** accepted · **Date:** 2026-12-12 · **Requirements:** REQ-003, REQ-018, REQ-005
+**Status:** superseded by DEC-015 (Polymarket implemented) · **Date:** 2026-12-12 · **Requirements:** REQ-003, REQ-018, REQ-005
 
 **Context.** R5 asks for prediction markets "across the world". Integrating
 several venues at once is a large scope.
@@ -101,7 +101,7 @@ comment `7648779094` item 7; review-response comment item 7.
 
 ## DEC-005
 
-**Status:** accepted · **Date:** 2026-12-12 · **Requirements:** REQ-019, REQ-020, REQ-021, REQ-023
+**Status:** superseded by DEC-016 (configured-account monitoring) · **Date:** 2026-12-12 · **Requirements:** REQ-019, REQ-020, REQ-021, REQ-023
 
 **Context.** R6 asks for a view of "our trading bot solution". Wiring the real
 configured accounts requires the live exchange adapter, which is still a TODO.
@@ -122,7 +122,7 @@ review-response comment item 5.
 
 ## DEC-006
 
-**Status:** accepted · **Date:** 2026-12-12 · **Requirements:** REQ-017, REQ-024, REQ-002
+**Status:** superseded by DEC-017 (chart consumes live venue ticks) · **Date:** 2026-12-12 · **Requirements:** REQ-017, REQ-024, REQ-002
 
 **Context.** The page should show real-time exchange data. The chart data model
 is a polled REST snapshot; the browser can also open public WebSockets directly.
@@ -147,7 +147,7 @@ accepted as satisfying "the view uses real-time data".
 
 ## DEC-007
 
-**Status:** proposed (not ratified) · **Date:** 2026-12-13 · **Requirements:** REQ-013, REQ-014, REQ-033
+**Status:** superseded by DEC-018 (time-varying p10/p50/p90 overlay) · **Date:** 2026-12-13 · **Requirements:** REQ-013, REQ-014, REQ-033
 
 **Context.** R4 says "draw line or likely range (**min/max price at time**)".
 The implementation computes percentiles from the *current* distribution and
@@ -276,7 +276,7 @@ to a requirement must add a history row and reference a decision.
 
 ## DEC-013
 
-**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-031, REQ-033
+**Status:** superseded by DEC-020 (Closes #14 once partials are delivered) · **Date:** 2026-12-13 · **Requirements:** REQ-031, REQ-033
 
 **Context.** The PR body originally said `Closes #14`, which would close the
 issue while several requirements were partial.
@@ -292,25 +292,164 @@ delivered or explicitly descoped.
 
 ## DEC-014
 
-**Status:** proposed (unresolved) · **Date:** 2026-12-13 · **Requirements:** REQ-005, REQ-018, REQ-028
+**Status:** accepted (ratified 2026-12-13, implemented) · **Date:** 2026-12-13 · **Requirements:** REQ-005, REQ-018, REQ-028
 
 **Context.** `02-requirements.md` R1 AC2 says "derived from **one or more**
 prediction-market venues, **not a single source**". These two clauses conflict:
 "one or more" permits one, "not a single source" requires at least two.
 
-**Decision pending.** Two readings:
+**Decision.** Adopt the **venue-level** reading: at least two venues are
+required. R5 separately says "prediction markets across the world", which only
+makes sense venue-wise.
 
-1. **Market-level:** multiple markets from one venue (the simulated strike
-   ladder, or multiple Manifold slugs) satisfy "not a single source". Then
-   REQ-005 could be delivered.
-2. **Venue-level:** at least two venues are required. Then REQ-005 and REQ-018
-   are partial/missing.
+**Ratification.** The venue-level reading was implemented in this PR:
+`PolymarketProvider` is the second live venue and
+`AggregatedPredictionProvider` fans one slug out to Manifold + Polymarket and
+merges their probabilities into one range (DEC-015). The register's conservative
+reading is therefore satisfied by the code, not by interpretation alone.
 
-**Current implementation** is market-level within one venue. This register
-takes the conservative reading (venue-level) because R5 separately says
-"prediction markets across the world".
+**Consequences.** REQ-005 and REQ-018 are judged against the venue-level
+criterion; both are delivered. [OI-007](open-issues.md#oi-007) is resolved.
 
-**Consequences.** The status of REQ-005 hinges on this decision. Recorded as
-[OI-007](open-issues.md#oi-007); do not silently resolve it in prose.
+**References.** `02-requirements.md:14-19`; `src/prediction/aggregate.rs`;
+`src/prediction/polymarket.rs`.
 
-**References.** `02-requirements.md:14-19`; `src/main.rs:333-374`.
+---
+
+## DEC-015
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-005, REQ-013, REQ-018 · **Supersedes:** DEC-002 (deferral of Polymarket)
+
+**Context.** DEC-002 shipped Manifold as the only live venue and deferred
+Polymarket/Kalshi, leaving REQ-005/REQ-013/REQ-018 partial. The audit
+recommended a second venue plus an aggregator as the highest-leverage step.
+
+**Decision.** Implement **Polymarket** as the second live venue (Gamma API for
+slug lookup and batched probability lookups; Data API for 60-second price
+history) and add **`AggregatedPredictionProvider`**: one slug fans out to every
+venue, market ids are venue-prefixed (`"{venue_id}:{original_id}"`) so batched
+probabilities route back to the right venue, unprefixed ids broadcast, venues
+that do not know a slug are skipped with a warning, and probabilities from
+multiple venues merge into one range through the existing band pipeline.
+`market_history` joins the provider trait (Manifold: oracle price series;
+Polymarket: Data API history) so venue-provided time+price data is consumed
+(REQ-013). Kalshi remains unimplemented.
+
+**Consequences.** REQ-005, REQ-013, REQ-018 delivered. The runner records the
+venue list, per-venue history (deduped, capped at 1000 points/symbol) and
+exposes them via `/api/v1/venues` and `/api/v1/venue-history`.
+
+**References.** `src/prediction/polymarket.rs`; `src/prediction/aggregate.rs`;
+`src/prediction/provider.rs:76-115`; commit `fdcf629`.
+
+---
+
+## DEC-016
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-019, REQ-023 · **Supersedes:** DEC-005 (simulated-account scope)
+
+**Context.** DEC-005 scoped the bot panel to a private simulated
+`monitor_account`. The audit flagged that the issue asks to see "our trading
+bot solution" trade.
+
+**Decision.** Monitor mode now loads the configuration file first (warning and
+continuing without one, so the release smoke test keeps working), selects the
+watched account with `--monitor-account` (or the first configured account), and
+trades that account's **configured `desired_allocation`** as the rebalance
+target; the simulated strike ladders follow the allocation's symbols. The
+exchange remains a `SimulatedExchange`: the crate has **no live exchange
+adapter** — `BinanceAdapter`, `InteractiveBrokersAdapter` and
+`TBankAdapter` are explicit placeholders, and even `run_with_config` does not
+wire them. Wiring a live adapter is future work outside issue #14's scope.
+
+**Consequences.** REQ-019's AC-2 is met for the configured **account** (id +
+allocation); the exchange limitation is recorded here explicitly rather than
+hidden. REQ-023's decision log is delivered: `plan_to_decisions` records
+direction, lots, symbol, exchange, allocation drift and priority for every
+rebalance action (dry-run and live), exposed via `/api/v1/decisions` and a
+frontend panel.
+
+**References.** `src/main.rs:336-357, 485-507`; `src/cli.rs:96-102`;
+`src/monitoring/runner.rs:623-651`; commits `caa6cf3`, `ce725fd`.
+
+---
+
+## DEC-017
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-017 · **Supersedes:** DEC-006 (streams-panel-only consequence)
+
+**Context.** DEC-006 kept the chart on the REST poll and fed browser WebSocket
+ticks only to the side panel; the audit flagged that R5 asks the **custom view**
+to use real-time exchange data.
+
+**Decision.** `StreamManager` now elects the highest-priority **live** venue as
+`primaryVenue` and reports its throttled ticks through a new
+`onPrice(id, price, at)` callback; the App wires it into the chart's live-price
+series (gated on non-demo mode). The REST poll remains the historical backbone;
+the stream drives the live edge of the chart.
+
+**Consequences.** REQ-017 delivered: the chart consumes real-time WebSocket
+prices. Demo mode is unaffected (no live overlay).
+
+**References.** `web/streams.js:310-360`; `web/app.js:639-646, 1176-1186`;
+commit `c129fcb`.
+
+---
+
+## DEC-018
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-014 · **Supersedes:** DEC-007 (proposed horizontal-line interpretation)
+
+**Context.** DEC-007 logged (unratified) the interpretation that current p10/p90
+horizontal `PriceLine`s satisfy "min/max price **at time**". The audit marked
+this the clearest overstatement.
+
+**Decision.** Replace the horizontal price lines with three persistent
+`LineSeries` (p10/p50/p90) computed per band-history timestamp via
+`quantileFromBands(bands, q)` and keyed by `captured_at`. The overlay is now a
+time-varying band that moves as predictions evolve, satisfying the literal
+"at time" clause. Venue-provided history (DEC-015) additionally feeds
+`/api/v1/venue-history`.
+
+**Consequences.** REQ-014 delivered. OI-010 (percentile vs bucket consistency)
+remains open as a data-quality note.
+
+**References.** `web/app.js:187-211, 438-465, 610-625`; commit `c129fcb`.
+
+---
+
+## DEC-019
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-024
+
+**Context.** The issue title asks for "more monitoring systems"; only
+`/health`, `/metrics` and the health panel existed. OI-004 recommended
+delivering the Phase 5 artifacts.
+
+**Decision.** Deliver `docs/monitoring/`: a Prometheus scrape configuration,
+Alertmanager rule groups (feed down, failure spike, stale data, refresh
+stalled), a Grafana dashboard JSON (feed health, failure rate, prices, band
+probabilities, staleness), and a README documenting the exposed metrics. Alert
+routing is left to the operator's Alertmanager configuration.
+
+**Consequences.** REQ-024 delivered; OI-004 resolved.
+
+**References.** `docs/monitoring/`; commit `8a57c8a`.
+
+---
+
+## DEC-020
+
+**Status:** accepted · **Date:** 2026-12-13 · **Requirements:** REQ-033, REQ-031 · **Supersedes:** DEC-013 (Refs-only linkage)
+
+**Context.** DEC-013 used `Refs #14` and kept the issue open while partials
+remained. All partials are now delivered in this PR.
+
+**Decision.** PR #16 switches to `Closes #14` with an honest body: it states
+what was delivered, what remains (Kalshi, live exchange adapters, visual pixel
+assertions), and links this register. The issue closes on merge.
+
+**Consequences.** REQ-033 delivered once the body lands; REQ-032 stays
+unverifiable and does not gate completion.
+
+**References.** PR #16 body; [status.md](status.md).

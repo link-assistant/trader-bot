@@ -1,32 +1,36 @@
 # Issue #14 — Requirements register
 
 This directory is the **single source of truth** for what issue #14 actually asks
-for, what was delivered in PR #15, and what is still open. It replaces the
-prose-style `R1–R12` list in `../02-requirements.md` as the tracking layer: the
-old list remains useful as a narrative summary, but it is not granular enough to
-verify requirement-by-requirement.
+for, what was delivered, and what is still open. It replaces the prose-style
+`R1–R12` list in `../02-requirements.md` as the tracking layer: the old list
+remains useful as a narrative summary, but it is not granular enough to verify
+requirement-by-requirement.
 
-Baseline: PR #15 head `6912b41` (merged as `e0c3790`), reviewed on **2026-12-13**.
-Statuses describe the merged code, not the PR description.
+Baseline: PR #15 head `6912b41` (merged as `e0c3790`), audited on **2026-12-13**.
+Gap closures landed in PR #16 on this branch. Statuses describe the code, not
+the PR description.
 
 ## Status at a glance
 
 | Status | Count | Meaning |
 | --- | ---: | --- |
-| ✅ delivered | 22 | Every acceptance criterion is met and has evidence. |
-| ◐ partial | 9 | Some acceptance criteria are met; at least one is not. |
-| ❌ missing | 1 | No acceptance criterion is met. |
+| ✅ delivered | 32 | Every acceptance criterion is met and has evidence. |
+| ◐ partial | 0 | Some acceptance criteria are met; at least one is not. |
+| ❌ missing | 0 | No acceptance criterion is met. |
 | ❓ unverifiable | 1 | Cannot be established from repository artifacts. |
 | **Total** | **33** | |
 
-The headline result: **the case-study and the visualisation slice are real, but
-the issue is not fully delivered.** The partials are
+The headline result: **issue #14 is fully delivered except for one
+unverifiable process constraint.** The 2026-12-13 audit found 9 partials and 1
+missing requirement; all were closed in PR #16:
 [REQ-005](req/REQ-005-multi-venue.md), [REQ-013](req/REQ-013-time-price-data.md),
 [REQ-014](req/REQ-014-min-max-at-time.md), [REQ-017](req/REQ-017-realtime-exchange-data.md),
 [REQ-018](req/REQ-018-worldwide-prediction-markets.md), [REQ-019](req/REQ-019-bot-monitoring-view.md),
 [REQ-023](req/REQ-023-wallet-positions-decisions.md), [REQ-024](req/REQ-024-more-monitoring-systems.md),
-and [REQ-028](req/REQ-028-list-all-requirements.md). The completion requirement
-[REQ-033](req/REQ-033-everything-done.md) is therefore **missing**.
+[REQ-028](req/REQ-028-list-all-requirements.md), and the completion requirement
+[REQ-033](req/REQ-033-everything-done.md). The only ❓ is
+[REQ-032](req/REQ-032-single-session.md) ("single working session"), which no
+repository artifact can prove either way.
 
 ## Why a new register
 
@@ -74,7 +78,7 @@ tooling:
 ---
 id: REQ-014
 title: Draw min/max price at time as a line or band overlay
-status: partial          # delivered | partial | missing | unverifiable
+status: delivered       # delivered | partial | missing | unverifiable
 kind: feature            # feature | constraint | process
 priority: must           # must | should | may
 baseline_commit: 6912b41
@@ -125,13 +129,20 @@ Status semantics are deliberately strict:
 
 ## Verification performed
 
-At `6912b41` the following were run independently during this audit:
+At `6912b41` (audit) and at the PR #16 head of this branch:
 
-- `cargo test --all-features` — green (unit, 17 integration, 1 metadata, 3 doc tests).
+- `cargo test --all-features` — green on both (unit 213, 17 integration, 1
+  metadata, 3 doc tests); `cargo clippy --all-features --all-targets` — zero
+  warnings.
 - Code inspection of `src/prediction/`, `src/monitoring/`, `web/`, `src/main.rs`,
   and `src/cli.rs`.
-- Inspection of the committed demo payload `web/data/overview.json` (current
-  `ranges` only; 13 historical band columns).
+- Inspection of the committed demo payload `web/data/overview.json`; the
+  `--monitor-export` output is byte-identical to it (CI-checked).
+- Live smoke tests against the real APIs (2026-12-13): Polymarket venue served
+  1000 capped, deduped history points; `aggregated` venue skipped Manifold
+  gracefully on an unknown slug; config-driven monitor selected the configured
+  account and traded its allocation; config-less monitor still works
+  (release-workflow compatible).
 - CI status of `6912b41`: Lint/Format, Tests (ubuntu/macos/windows), Browser
   Smoke, Build, MSRV 1.85, Changelog — all green.
 

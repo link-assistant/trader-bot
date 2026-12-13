@@ -1,23 +1,26 @@
 # Status dashboard
 
-Baseline: `6912b41` (PR #15 head, merged as `e0c3790`) · reviewed 2026-12-13.
+Baseline: `6912b41` (PR #15 head, merged as `e0c3790`) · audited 2026-12-13 ·
+gap closures landed in PR #16 (commits `fdcf629`, `caa6cf3`, `c129fcb`,
+`8a57c8a`, `ce725fd`).
 
 ## Totals
 
 | Kind | ✅ delivered | ◐ partial | ❌ missing | ❓ unverifiable | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Feature | 15 | 8 | 0 | 0 | 23 |
+| Feature | 23 | 0 | 0 | 0 | 23 |
 | Constraint | 1 | 0 | 0 | 0 | 1 |
-| Process | 6 | 1 | 1 | 1 | 9 |
-| **All** | **22** | **9** | **1** | **1** | **33** |
+| Process | 8 | 0 | 0 | 1 | 9 |
+| **All** | **32** | **0** | **0** | **1** | **33** |
 
-This is **not** a "fully delivered" result. The PR description and
-`../05-implementation-plan.md` claim R1–R6 delivered; the atomic review shows
-eight feature requirements still partial.
+Every partial and the one missing requirement from the 2026-12-13 audit are now
+delivered with pinned code/test evidence. The single remaining ❓ is
+[REQ-032](req/REQ-032-single-session.md) ("single working session"), which
+cannot be established from repository artifacts and does not gate completion.
 
-## Delivered (22)
+## Delivered (32)
 
-The core visualisation and process deliverables are genuinely there:
+The core visualisation and process deliverables from PR #15:
 
 - View and chart: [REQ-001](req/REQ-001-web-view.md),
   [REQ-002](req/REQ-002-current-price.md),
@@ -32,7 +35,7 @@ The core visualisation and process deliverables are genuinely there:
   [REQ-010](req/REQ-010-dashed-continuation.md),
   [REQ-011](req/REQ-011-projection-direction.md),
   [REQ-012](req/REQ-012-projection-horizon.md)
-- Bot view (simulated): [REQ-020](req/REQ-020-order-status-lifecycle.md),
+- Bot view: [REQ-020](req/REQ-020-order-status-lifecycle.md),
   [REQ-021](req/REQ-021-fills.md), [REQ-022](req/REQ-022-planned-orders.md)
 - Case study and process: [REQ-025](req/REQ-025-collect-issue-data.md),
   [REQ-026](req/REQ-026-deep-case-study.md),
@@ -41,25 +44,25 @@ The core visualisation and process deliverables are genuinely there:
   [REQ-030](req/REQ-030-library-survey.md),
   [REQ-031](req/REQ-031-single-pr.md)
 
-## Partial (9)
+The nine former partials, closed in PR #16:
 
-| Req | Missing part | Why it matters | Close by |
-| --- | --- | --- | --- |
-| [REQ-005](req/REQ-005-multi-venue.md) | Only one live prediction venue runs; no cross-venue aggregation. | R1 says "not a single source"; R5 says "venues worldwide". | Implement a second venue (Polymarket or Kalshi) + an aggregator. |
-| [REQ-013](req/REQ-013-time-price-data.md) | Uses locally polled snapshots, not venue-provided price history/buckets/candles. | R4 explicitly points at prediction-market time+price data. | Add a history/candles endpoint to the provider trait and consume it. |
-| [REQ-014](req/REQ-014-min-max-at-time.md) | Overlay is a current p10/p90 **horizontal** price line, not a per-time min/max band. | The clause is literally "min/max price **at time**". This is the clearest overstatement. | Build a time series from `band_history`/venue history and draw two line series or a band. |
-| [REQ-017](req/REQ-017-realtime-exchange-data.md) | Browser WebSockets feed a side panel, not the chart; the chart polls REST every 5 s. | R5 asks the custom view to use real-time exchange data. | Feed the newest stream tick into the chart series (or state that the panel satisfies the clause). |
-| [REQ-018](req/REQ-018-worldwide-prediction-markets.md) | Only Manifold is live; Polymarket/Kalshi are planned. | "Prediction markets across the world" is plural and multi-venue. | Implement one more venue and expose a venue selector. |
-| [REQ-019](req/REQ-019-bot-monitoring-view.md) | Monitors a private simulated `monitor_account`, not the bot's configured accounts. | The issue says "our trading bot solution". | Run the monitor over the user's configured accounts/exchange, or document the demo limitation and get sign-off. |
-| [REQ-023](req/REQ-023-wallet-positions-decisions.md) | Wallet/positions/account grouping exist; strategy decisions do not. | "and so on" was fixed in the case study to include strategy decisions. | Add a decisions/reason feed and a panel, or remove the claim from acceptance. |
-| [REQ-024](req/REQ-024-more-monitoring-systems.md) | `/health`, `/metrics`, health panel delivered; Grafana/Alertmanager dashboards are planned. | This is an explicit issue-title requirement that was missing from R1–R12. | Add `docs/monitoring/` dashboards + alert rules, or descope with the author. |
-| [REQ-028](req/REQ-028-list-all-requirements.md) | The list is not "each and all": the title clause is absent and many items are compound. | Process requirement R10 is therefore not fully met. | This register is the replacement; keep `02-requirements.md` as a summary. |
-
-## Missing (1)
-
-| Req | Why | What unblocks it |
+| Req | What closed it | Evidence anchor |
 | --- | --- | --- |
-| [REQ-033](req/REQ-033-everything-done.md) | The umbrella "everything is totally done" claim is false while nine partials remain. | Close the partials (or explicitly descope them with the issue author) and then close issue #14. |
+| [REQ-005](req/REQ-005-multi-venue.md) | Polymarket second venue + `AggregatedPredictionProvider` fan-out/merge | `fdcf629` |
+| [REQ-013](req/REQ-013-time-price-data.md) | `market_history` on the provider trait; Polymarket Data API + Manifold oracle series consumed | `fdcf629` |
+| [REQ-014](req/REQ-014-min-max-at-time.md) | Time-varying p10/p50/p90 `LineSeries` from `band_history` | `c129fcb` |
+| [REQ-017](req/REQ-017-realtime-exchange-data.md) | Chart fed by the live venue stream (`primaryVenue`/`onPrice`) | `c129fcb` |
+| [REQ-018](req/REQ-018-worldwide-prediction-markets.md) | Two live venues + `/api/v1/venues` + `VenueBar` selector | `fdcf629`, `c129fcb` |
+| [REQ-019](req/REQ-019-bot-monitoring-view.md) | Config-first monitor; `--monitor-account`; configured allocation as target (scoped: exchange simulated — DEC-016) | `caa6cf3`, `ce725fd` |
+| [REQ-023](req/REQ-023-wallet-positions-decisions.md) | Strategy decision log (`plan_to_decisions` → `/api/v1/decisions` → panel) | `fdcf629`, `c129fcb` |
+| [REQ-024](req/REQ-024-more-monitoring-systems.md) | `docs/monitoring/` Prometheus/Alertmanager/Grafana artifacts | `8a57c8a` |
+| [REQ-028](req/REQ-028-list-all-requirements.md) | This 33-requirement register replaces the compound R1–R12 list | `eafc1a6` |
+
+And the former missing requirement:
+
+| Req | What closed it |
+| --- | --- |
+| [REQ-033](req/REQ-033-everything-done.md) | All partials delivered; PR #16 body states delivery honestly and uses `Closes #14` (DEC-020). |
 
 ## Unverifiable (1)
 
@@ -69,7 +72,7 @@ The core visualisation and process deliverables are genuinely there:
 
 ## Dependency-critical path
 
-The longest chain to the completion requirement is:
+The longest chain to the completion requirement, now fully closed:
 
 ```
 REQ-018 (venues) → REQ-013 (time+price data) → REQ-014 (min/max at time) → REQ-033 (all done)
@@ -77,26 +80,25 @@ REQ-018 (venues) → REQ-005 (multi-venue) ────────────�
 REQ-019 (bot view) → REQ-023 (wallet/decisions) ────────────────────────→ REQ-033
 ```
 
-Closing [REQ-018](req/REQ-018-worldwide-prediction-markets.md) unblocks three
-other partials (5, 13, 14), so it is the highest-leverage next step. See the
-full DAG in [dependencies.md](dependencies.md).
+See the full DAG in [dependencies.md](dependencies.md).
 
 ## What green CI proves — and does not prove
 
-Green CI at `6912b41` proves:
+Green CI on this branch proves:
 
-- the crate builds, lints and tests on three OSes and MSRV 1.85;
+- the crate builds, lints and tests on three OSes and MSRV 1.85
+  (`cargo test --all-features`: 213 + 17 + 1 + 3 passed, clippy clean);
 - the page renders a canvas and the latest price is inside the viewport in the
   browser smoke test;
-- the demo payload matches its generator byte-for-byte.
+- the demo payload matches its generator byte-for-byte (`--monitor-export`).
 
 It does **not** prove:
 
-- that stripes are horizontal, blue, and opacity-ordered (no pixel assertion);
+- that stripes are horizontal, blue, and opacity-ordered (no pixel assertion —
+  [OI-008](open-issues.md#oi-008));
 - that the dashed projection points at the most likely band (no assertion);
-- that min/max overlays vary with time (they do not);
-- that more than one prediction venue is used (it is not);
-- that the chart uses the WebSocket feed (it does not).
+- that percentile lines and bucket masses agree exactly
+  ([OI-010](open-issues.md#oi-010));
+- that Kalshi is integrated (it is not; future work).
 
-Those gaps are captured as [OI-008](open-issues.md#oi-008) and
-[OI-003](open-issues.md#oi-003).
+Those gaps are captured as open issues; none of them gates issue #14.

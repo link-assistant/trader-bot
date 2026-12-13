@@ -128,10 +128,12 @@ REQ-018 (prediction venue) → REQ-005 (multi-venue) → REQ-033
 REQ-019 (bot view) → REQ-023 (wallet/positions/decisions) → REQ-033
 ```
 
-[REQ-018](req/REQ-018-worldwide-prediction-markets.md) is the highest-leverage
-open requirement: it blocks the data, range, multi-venue, and monitoring
-requirements, and it directly unlocks the two most important partials
-(REQ-005, REQ-013).
+[REQ-018](req/REQ-018-worldwide-prediction-markets.md) was the highest-leverage
+requirement in the 2026-12-13 audit: it blocked the data, range, multi-venue,
+and monitoring requirements, and closing it (Polymarket + aggregator, DEC-015)
+unlocked REQ-005, REQ-013 and REQ-014 in one step. All edges below are now
+satisfied; the graph is unchanged because dependency edges are capability-level,
+not status-level.
 
 ## What is intentionally *not* a dependency
 
