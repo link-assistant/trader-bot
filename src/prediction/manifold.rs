@@ -20,6 +20,11 @@
 //! Binary price-level markets ("Will BTC be above $55k …?") carry no
 //! structured strike field, so [`parse_strike_from_question`] extracts the
 //! dollar threshold from the question text as a heuristic.
+//!
+//! Manifold has no per-market history endpoint, but its oracle feeds do
+//! ([`GET /v0/get-oracle-price-series`]): the venue-provided time+price
+//! series backing its price markets (REQ-013). [`ManifoldProvider::
+//! market_history`] maps a tracked symbol onto the matching oracle feed.
 
 use std::collections::HashMap;
 
@@ -28,13 +33,22 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use super::{PredictionMarket, PredictionMarketInfo, PredictionMarketProvider, PredictionResult};
+use super::{
+    PredictionMarket, PredictionMarketInfo, PredictionMarketProvider, PredictionResult,
+    VenuePricePoint,
+};
 
 /// Default base URL of the Manifold public API.
 pub const DEFAULT_BASE_URL: &str = "https://api.manifold.markets/v0";
 
 /// Maximum number of market ids per `market-probs` request.
 const MAX_PROBS_BATCH: usize = 100;
+
+/// Oracle-feed bucket size for `market_history` (seconds).
+const ORACLE_BUCKET_SECONDS: i64 = 300;
+
+/// Maximum oracle-feed points per `market_history` request.
+const ORACLE_HISTORY_LIMIT: u32 = 500;
 
 /// Raw market payload returned by the Manifold API.
 #[derive(Debug, Deserialize)]
@@ -75,6 +89,45 @@ struct ManifoldMarket {
 struct ManifoldProb {
     /// Quoted probability, absent for markets without one (e.g. perps).
     prob: Option<f64>,
+}
+
+/// One entry of the `get-oracle-price-series` response: `{"ts": …, "price": …}`.
+#[derive(Debug, Deserialize)]
+struct OraclePoint {
+    /// Millisecond epoch timestamp of the observation.
+    ts: i64,
+    /// Oracle price at that time.
+    price: f64,
+}
+
+/// Maps a market question onto Manifold's oracle feed id (e.g. "btc-usd").
+///
+/// Whole-token matching so words like "whether" are not mistaken for "eth".
+fn oracle_feed_id(question: &str) -> Option<&'static str> {
+    let tokens: Vec<String> = question
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens
+        .iter()
+        .any(|token| token == "bitcoin" || token == "btc")
+    {
+        Some("btc-usd")
+    } else if tokens
+        .iter()
+        .any(|token| token == "ethereum" || token == "eth")
+    {
+        Some("eth-usd")
+    } else if tokens
+        .iter()
+        .any(|token| token == "solana" || token == "sol")
+    {
+        Some("sol-usd")
+    } else {
+        None
+    }
 }
 
 /// Provider for the Manifold prediction market (https://manifold.markets).
@@ -120,6 +173,39 @@ impl ManifoldProvider {
         let market: ManifoldMarket = response.json().await?;
         Ok(market)
     }
+
+    /// Fetches the venue-provided oracle price series for one feed (REQ-013).
+    ///
+    /// Manifold's oracle feeds (`btc-usd`, `eth-usd`, …) are the time+price
+    /// series backing its price markets; bucketed at
+    /// [`ORACLE_BUCKET_SECONDS`] with at most [`ORACLE_HISTORY_LIMIT`] points.
+    pub async fn oracle_series(&self, feed_id: &str) -> PredictionResult<Vec<VenuePricePoint>> {
+        let url = format!("{}/get-oracle-price-series", self.base_url);
+        let limit = ORACLE_HISTORY_LIMIT.to_string();
+        let bucket = ORACLE_BUCKET_SECONDS.to_string();
+        let response = self
+            .client
+            .get(url)
+            .query(&[
+                ("feedId", feed_id),
+                ("limit", limit.as_str()),
+                ("bucketSeconds", bucket.as_str()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?;
+        let points: Vec<OraclePoint> = response.json().await?;
+        Ok(points
+            .into_iter()
+            .filter_map(|point| {
+                DateTime::from_timestamp_millis(point.ts).map(|timestamp| VenuePricePoint {
+                    timestamp,
+                    price: point.price,
+                    provider: self.info.id.clone(),
+                })
+            })
+            .collect())
+    }
 }
 
 impl Default for ManifoldProvider {
@@ -158,7 +244,7 @@ fn derive_probability(market: &ManifoldMarket) -> f64 {
 /// Supports comma-grouped digits and a trailing `k`/`K` multiplier. Returns
 /// the first plausible amount found; `None` when the question has no dollar
 /// figure.
-fn parse_strike_from_question(question: &str) -> Option<Decimal> {
+pub fn parse_strike_from_question(question: &str) -> Option<Decimal> {
     let bytes = question.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -280,6 +366,17 @@ impl PredictionMarketProvider for ManifoldProvider {
             }
         }
         Ok(result)
+    }
+
+    async fn market_history(&self, slug: &str) -> PredictionResult<Vec<VenuePricePoint>> {
+        // Manifold has no per-market history endpoint; the venue-provided
+        // time+price series lives in the oracle feeds backing its price
+        // markets. Resolve the market's feed from its question.
+        let market = self.fetch_market(slug).await?;
+        match oracle_feed_id(&market.question) {
+            Some(feed_id) => self.oracle_series(feed_id).await,
+            None => Ok(Vec::new()),
+        }
     }
 }
 

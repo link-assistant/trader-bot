@@ -48,12 +48,19 @@ impl SimulatedPredictionProvider {
     /// Creates an empty simulated provider.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_info(PredictionMarketInfo::new(
+            "SIMULATED",
+            "Simulated Prediction Markets",
+            "https://localhost/",
+        ))
+    }
+
+    /// Creates an empty simulated provider with custom info (e.g. a distinct
+    /// venue id for multi-venue tests).
+    #[must_use]
+    pub fn with_info(info: PredictionMarketInfo) -> Self {
         Self {
-            info: PredictionMarketInfo::new(
-                "SIMULATED",
-                "Simulated Prediction Markets",
-                "https://localhost/",
-            ),
+            info,
             markets: Arc::new(RwLock::new(HashMap::new())),
             jitter_state: Arc::new(RwLock::new(0x2545_F491_4F46_6DD5)),
         }

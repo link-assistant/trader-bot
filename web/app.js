@@ -176,6 +176,30 @@ function cdfAt(cdf, price) {
 }
 
 /**
+ * Computes a quantile of a band snapshot (REQ-014).
+ *
+ * Bands tile the price axis: each band covers `[low, high)` and carries its
+ * share of the predicted distribution's mass. Walking the bands and treating
+ * the mass as uniformly distributed inside each band gives the price below
+ * which `q` of the probability mass lies (linear interpolation within the
+ * band that contains the quantile).
+ */
+function quantileFromBands(bands, q) {
+  let cumulative = 0;
+  for (const band of bands) {
+    const mass = band.probability || 0;
+    if (mass <= 0) continue;
+    if (cumulative + mass >= q) {
+      const within = (q - cumulative) / mass;
+      return band.low + within * (band.high - band.low);
+    }
+    cumulative += mass;
+  }
+  const last = bands[bands.length - 1];
+  return last ? last.high : null;
+}
+
+/**
  * Resamples every band snapshot onto one shared, fixed price grid.
  *
  * Raw snapshots have per-snapshot bucket boundaries (the distribution shifts
@@ -271,14 +295,20 @@ function computeGridStep(times, containerWidth) {
  * timestamps of the stripe columns; each bucket keeps the last price seen in
  * it. The raw latest point is kept at its exact time so the line ends at the
  * freshest price.
+ *
+ * Bucket times are clamped to the earliest raw point: epoch alignment can
+ * floor the first bucket up to a full step *before* the first real price,
+ * which would render the line starting before any data existed (and outside
+ * the chart's viewport).
  */
 function bucketPoints(points, step) {
   if (points.length === 0) {
     return [];
   }
+  const firstTime = points[0].time;
   const buckets = new Map();
   for (const point of points) {
-    buckets.set(Math.floor(point.time / step) * step, point.value);
+    buckets.set(Math.max(Math.floor(point.time / step) * step, firstTime), point.value);
   }
   const bucketed = [];
   for (const [time, value] of buckets) {
@@ -408,12 +438,69 @@ function createChartView(container) {
     lastValueVisible: false,
   });
 
+  // Time-varying prediction percentiles (REQ-014): p10/p50/p90 lines derived
+  // from the band history, so the predicted range moves as predictions evolve
+  // instead of being flat horizontal lines.
+  const p10Series = chart.addSeries(LineSeries, {
+    color: '#ab47bc',
+    lineWidth: 1,
+    lineStyle: LineStyle.Dashed,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+    title: ' p10',
+  });
+  const p50Series = chart.addSeries(LineSeries, {
+    color: '#ce93d8',
+    lineWidth: 1,
+    lineStyle: LineStyle.Solid,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+    title: ' p50',
+  });
+  const p90Series = chart.addSeries(LineSeries, {
+    color: '#ab47bc',
+    lineWidth: 1,
+    lineStyle: LineStyle.Dashed,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+    title: ' p90',
+  });
+
   const markers = createSeriesMarkers(priceSeries, []);
 
   let overlayLines = [];
   let lastSymbol = null;
   let lastPricePoints = [];
   let lastStripeColumns = 0;
+  let lastHorizon = null;
+  // Explicit viewport control: Lightweight Charts recalculates the time scale
+  // whenever series data changes (setData / update), which can slide the
+  // visible range off the rendered price line without any user input (the
+  // browser-smoke regression guard caught exactly that). Until the user
+  // interacts, keep the viewport covering the full data range; afterwards,
+  // respect their zoom and pan.
+  let userInteracted = false;
+  const markInteracted = () => {
+    userInteracted = true;
+  };
+  container.addEventListener('wheel', markInteracted, { passive: true });
+  container.addEventListener('pointerdown', markInteracted);
+  container.addEventListener('touchstart', markInteracted, { passive: true });
+
+  function ensureViewCoversData() {
+    if (userInteracted || lastPricePoints.length === 0) {
+      return;
+    }
+    const from = lastPricePoints[0].time;
+    const to = Math.max(lastPricePoints[lastPricePoints.length - 1].time, lastHorizon ?? 0);
+    const visible = chart.timeScale().getVisibleRange();
+    if (!visible || visible.from > from || visible.to < to) {
+      chart.timeScale().setVisibleRange({ from, to });
+    }
+  }
 
   // Debug hook for the browser smoke test (CI): reports what the chart
   // actually renders — the visible range and the first/last rendered price
@@ -513,9 +600,9 @@ function createChartView(container) {
       }
       projectionSeries.setData(projection);
 
-      // Price-line overlays: 24h exchange high/low plus the min/max
-      // price-at-time (p10/p90) derived from the prediction-market
-      // distribution (R4).
+      // Price-line overlays: 24h exchange high/low. The prediction
+      // percentiles (p10/p50/p90) are drawn as time-varying line series
+      // below instead of flat price lines (REQ-014).
       for (const line of overlayLines) {
         priceSeries.removePriceLine(line);
       }
@@ -551,36 +638,23 @@ function createChartView(container) {
           );
         }
       }
-      const range = data.ranges && data.ranges[symbol];
-      const percentiles = range && range.percentiles;
-      if (percentiles) {
-        const p10 = num(percentiles.p10);
-        const p90 = num(percentiles.p90);
-        if (p10 !== null) {
-          overlayLines.push(
-            priceSeries.createPriceLine({
-              price: p10,
-              color: '#ab47bc',
-              lineWidth: 1,
-              lineStyle: LineStyle.Dashed,
-              axisLabelVisible: true,
-              title: 'prediction p10',
-            }),
-          );
-        }
-        if (p90 !== null) {
-          overlayLines.push(
-            priceSeries.createPriceLine({
-              price: p90,
-              color: '#ab47bc',
-              lineWidth: 1,
-              lineStyle: LineStyle.Dashed,
-              axisLabelVisible: true,
-              title: 'prediction p90',
-            }),
-          );
-        }
+      // Time-varying prediction percentiles (REQ-014): walk the band history
+      // and draw p10/p50/p90 lines that move as predictions evolve, replacing
+      // the old flat horizontal p10/p90 price lines.
+      const p10Points = [];
+      const p50Points = [];
+      const p90Points = [];
+      for (const entry of bandEntries) {
+        const q10 = quantileFromBands(entry.bands, 0.1);
+        const q50 = quantileFromBands(entry.bands, 0.5);
+        const q90 = quantileFromBands(entry.bands, 0.9);
+        if (q10 !== null) p10Points.push({ time: entry.time, value: q10 });
+        if (q50 !== null) p50Points.push({ time: entry.time, value: q50 });
+        if (q90 !== null) p90Points.push({ time: entry.time, value: q90 });
       }
+      p10Series.setData(p10Points);
+      p50Series.setData(p50Points);
+      p90Series.setData(p90Points);
 
       // Trade markers on the price chart (R6).
       markers.setMarkers(buildTradeMarkers(data.trades, symbol));
@@ -589,8 +663,26 @@ function createChartView(container) {
         chart.timeScale().fitContent();
         lastSymbol = symbol;
       }
+      lastHorizon = horizon;
+      ensureViewCoversData();
+    },
+    // Real-time exchange ticks (REQ-017): append/update the latest price bar
+    // from a WebSocket feed between polling refreshes. Only ticks for the
+    // currently selected symbol are applied; the next overview poll
+    // re-buckets the full history and takes over again.
+    updateLivePrice(symbol, price) {
+      if (symbol !== lastSymbol || !Number.isFinite(price) || price <= 0) {
+        return;
+      }
+      priceSeries.update({ time: Math.floor(Date.now() / 1000), value: price });
+      // Live ticks extend the series beyond the last bucket; keep the viewport
+      // covering the data until the user takes over.
+      ensureViewCoversData();
     },
     remove() {
+      container.removeEventListener('wheel', markInteracted);
+      container.removeEventListener('pointerdown', markInteracted);
+      container.removeEventListener('touchstart', markInteracted);
       chart.remove();
     },
   };
@@ -612,13 +704,56 @@ function SymbolTabs({ symbols, selected, onSelect }) {
   `;
 }
 
+// Prediction venues behind the data feeds (REQ-018): chips make the venue
+// diversity visible and select which venue's prediction snapshots the chart
+// uses ("All" merges every venue into one range).
+function VenueBar({ venues, selected, onSelect }) {
+  if (!venues || venues.length === 0) {
+    return null;
+  }
+  return html`
+    <nav class="venue-bar">
+      <span class="muted">Venues:</span>
+      <button
+        class=${`tab ${selected === null ? 'active' : ''}`}
+        onClick=${() => onSelect(null)}
+      >All</button>
+      ${venues.map(
+        (venue) => html`
+          <button
+            key=${venue}
+            class=${`tab ${venue === selected ? 'active' : ''}`}
+            onClick=${() => onSelect(venue)}
+          >${venue}</button>
+        `,
+      )}
+    </nav>
+  `;
+}
+
+// Filters prediction snapshots down to one venue (null = every venue).
+// Snapshots without a provider are kept in the "All" view and dropped when
+// a specific venue is selected.
+function filterByVenue(data, venue) {
+  if (!data || !venue || !data.predictions) {
+    return data;
+  }
+  const predictions = {};
+  for (const [symbol, snapshots] of Object.entries(data.predictions)) {
+    predictions[symbol] = snapshots.filter(
+      (snapshot) => snapshot.provider === venue,
+    );
+  }
+  return { ...data, predictions };
+}
+
 function Legend() {
   return html`
     <div class="legend">
       <span><i class="swatch price"></i> price</span>
       <span><i class="swatch stripe"></i> likelihood stripes</span>
       <span><i class="swatch projection"></i> projection to resolution</span>
-      <span><i class="swatch percentile"></i> prediction p10/p90</span>
+      <span><i class="swatch percentile"></i> prediction p10/p50/p90</span>
       <span><i class="swatch high"></i> 24h high/low</span>
     </div>
   `;
@@ -802,6 +937,53 @@ function OrdersPanel({ orders }) {
   `;
 }
 
+// Strategy decision log (REQ-023): why the bot took each rebalance action.
+function DecisionsPanel({ decisions }) {
+  const list = decisions || [];
+  return html`
+    <section class="panel">
+      <h2>Strategy decisions</h2>
+      ${list.length === 0
+        ? html`<p class="muted">No decisions recorded yet.</p>`
+        : html`
+            <table>
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Symbol</th>
+                  <th>Exchange</th>
+                  <th>Side</th>
+                  <th>Lots</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${list.map(
+                  (decision, index) => html`
+                    <tr
+                      key=${index}
+                      class=${decision.direction === 'buy' ? 'buy' : 'sell'}
+                    >
+                      <td>
+                        ${decision.decided_at
+                          ? html`${ageSeconds(decision.decided_at)}s ago`
+                          : '—'}
+                      </td>
+                      <td>${decision.symbol}</td>
+                      <td>${decision.exchange}</td>
+                      <td>${decision.direction}</td>
+                      <td>${decision.lots}</td>
+                      <td>${decision.reason ?? ''}</td>
+                    </tr>
+                  `,
+                )}
+              </tbody>
+            </table>
+          `}
+    </section>
+  `;
+}
+
 function HealthPanel({ health }) {
   if (!health) {
     return null;
@@ -860,6 +1042,7 @@ function App() {
   const [data, setData] = useState(null);
   const [health, setHealth] = useState(null);
   const [symbol, setSymbol] = useState(null);
+  const [venue, setVenue] = useState(null);
   const [error, setError] = useState(null);
   const [demo, setDemo] = useState(false);
   const [stale, setStale] = useState(false);
@@ -979,12 +1162,12 @@ function App() {
     };
   }, []);
 
-  // Push fresh data into the chart.
+  // Push fresh data into the chart, filtered to the selected venue (REQ-018).
   useEffect(() => {
     if (data && symbol && viewRef.current) {
-      viewRef.current.update(data, symbol);
+      viewRef.current.update(filterByVenue(data, venue), symbol);
     }
-  }, [data, symbol]);
+  }, [data, symbol, venue]);
 
   const symbols = data ? (data.prices || []).map((price) => price.symbol) : [];
 
@@ -1023,9 +1206,23 @@ function App() {
             onSelect=${setSymbol}
           />`
         : null}
+      <${VenueBar}
+        venues=${data ? data.venues : null}
+        selected=${venue}
+        onSelect=${setVenue}
+      />
       <${Legend} />
       <div ref=${containerRef} class="chart"></div>
-      <${StreamsPanel} symbol=${symbol} />
+      <${StreamsPanel}
+        symbol=${symbol}
+        onPrice=${(venue, price) => {
+          // Static demo payloads are not extended with live ticks.
+          if (demoRef.current || !viewRef.current) {
+            return;
+          }
+          viewRef.current.updateLivePrice(symbol, price);
+        }}
+      />
       <div class="panel-grid">
         <${WalletPanel} wallet=${data ? data.wallet : null} />
         <${HealthPanel} health=${health} />
@@ -1033,6 +1230,7 @@ function App() {
       <${PositionsPanel} positions=${data ? data.positions : null} />
       <${TradesPanel} trades=${data ? data.trades : null} />
       <${OrdersPanel} orders=${data ? data.orders : null} />
+      <${DecisionsPanel} decisions=${data ? data.decisions : null} />
     </div>
   `;
 }

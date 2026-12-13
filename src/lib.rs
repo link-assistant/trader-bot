@@ -95,8 +95,9 @@ pub mod prelude {
     pub use crate::exchange::{ExchangeError, ExchangeProvider, ExchangeResult};
     pub use crate::monitoring::{MonitoringRunner, MonitoringState};
     pub use crate::prediction::{
-        ManifoldProvider, PredictionError, PredictionMarket, PredictionMarketProvider,
-        PredictionSnapshot, SimulatedPredictionProvider,
+        AggregatedPredictionProvider, ManifoldProvider, PolymarketProvider, PredictionError,
+        PredictionMarket, PredictionMarketProvider, PredictionSnapshot,
+        SimulatedPredictionProvider,
     };
     pub use crate::simulator::SimulatedExchange;
     pub use crate::strategy::{

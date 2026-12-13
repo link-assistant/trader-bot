@@ -21,11 +21,14 @@ use crate::domain::{
 };
 use crate::prediction::{
     build_likelihood_bands, build_range_distributions, normal_survival, PredictionSnapshot,
+    VenuePricePoint,
 };
 
 use super::runner::{BAND_COUNT, BAND_SPREAD, RANGE_BUCKETS};
 use super::server::OverviewResponse;
-use super::state::{MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot};
+use super::state::{
+    DecisionSnapshot, MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot,
+};
 
 /// Seed for the demo PRNG (fixed so generated data is reproducible).
 const DEMO_SEED: u32 = 0x7c3e_9a11;
@@ -275,9 +278,11 @@ fn generate_price_series(
 ///
 /// The strike is fixed; the probability random-walks around its starting
 /// value. `close_time` is the projection horizon (R3) for the dashed
-/// trend-line continuation.
+/// trend-line continuation. `provider` tags the venue that would list the
+/// market (snapshot provenance, REQ-005).
 fn generate_snapshots(
     market: &DemoMarket,
+    provider: &str,
     rng: &mut DemoRng,
     reference_time: DateTime<Utc>,
 ) -> Vec<PredictionSnapshot> {
@@ -302,6 +307,7 @@ fn generate_snapshots(
             volume,
             close_time: Some(reference_time + Duration::days(DEMO_CLOSE_DAYS)),
             captured_at,
+            provider: provider.to_string(),
         });
     }
     snapshots
@@ -360,6 +366,39 @@ fn demo_orders(latest: &[PricePoint]) -> PlannedOrders {
     orders.set_total_buy_value(total_buy);
     orders.set_total_sell_value(total_sell);
     orders
+}
+
+/// Builds the demo strategy decision log (REQ-023): one entry per planned
+/// rebalance action, with the reason it was taken.
+fn demo_decisions(decided_at: DateTime<Utc>) -> Vec<DecisionSnapshot> {
+    let plans: [(&str, OrderDirection, u32, Decimal, Decimal); 2] = [
+        ("BTC-USD", OrderDirection::Buy, 1, dec!(55), dec!(60)),
+        ("ETH-USD", OrderDirection::Sell, 2, dec!(45), dec!(40)),
+    ];
+
+    plans
+        .iter()
+        .enumerate()
+        .map(|(index, (symbol, direction, lots, current, target))| {
+            let drift = (target - current).to_f64().unwrap_or(0.0);
+            let label = if direction == &OrderDirection::Buy {
+                "buy"
+            } else {
+                "sell"
+            };
+            DecisionSnapshot {
+                symbol: (*symbol).to_string(),
+                exchange: "SIMULATED".to_string(),
+                direction: *direction,
+                lots: *lots,
+                reason: format!(
+                    "{label} {lots} lot(s) of {symbol} on SIMULATED: allocation drifts from {current}% to {target}% ({drift:+.2} pp, priority #{priority}), demo data",
+                    priority = index + 1
+                ),
+                decided_at: decided_at - Duration::minutes(5),
+            }
+        })
+        .collect()
 }
 
 /// Builds the demo wallet (R6) from the latest prices.
@@ -472,7 +511,11 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
     }
 
     // Strike-based prediction snapshots per symbol, the stripe columns derived
-    // from them, and the R4 price-range distributions.
+    // from them, and the R4 price-range distributions. Alternate demo venues
+    // so the multi-venue provenance UI (REQ-005 / REQ-018) has data.
+    state
+        .set_venues(vec!["MANIFOLD".to_string(), "POLYMARKET".to_string()])
+        .await;
     for &(symbol, base, _) in &DEMO_SYMBOLS {
         let points: &[PricePoint] = series
             .iter()
@@ -480,11 +523,19 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
             .map_or(&[], |(_, points)| points.as_slice());
 
         let mut snapshots: Vec<PredictionSnapshot> = Vec::new();
-        for market in DEMO_MARKETS
-            .iter()
-            .filter(|candidate| candidate.symbol == symbol)
-        {
-            snapshots.extend(generate_snapshots(market, &mut rng, reference_time));
+        let mut venue_candidates: Vec<(f64, Vec<PredictionSnapshot>)> = Vec::new();
+        for (index, market) in DEMO_MARKETS.iter().enumerate() {
+            if market.symbol != symbol {
+                continue;
+            }
+            let provider = if index % 2 == 0 {
+                "MANIFOLD"
+            } else {
+                "POLYMARKET"
+            };
+            let generated = generate_snapshots(market, provider, &mut rng, reference_time);
+            venue_candidates.push(((market.strike - base).abs(), generated.clone()));
+            snapshots.extend(generated);
         }
         // Interleave markets by capture time so the history reads chronologically.
         snapshots.sort_by_key(|snapshot| snapshot.captured_at);
@@ -492,6 +543,23 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
         for snapshot in &snapshots {
             state.push_prediction(snapshot.clone()).await;
         }
+
+        // Venue-provided time+price history (REQ-013): the two demo markets
+        // closest to the spot price, each tagged with its venue — the overlay
+        // the chart draws behind the exchange series.
+        venue_candidates
+            .sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut venue_points = Vec::new();
+        for (_, market_snapshots) in venue_candidates.into_iter().take(2) {
+            for snapshot in &market_snapshots {
+                venue_points.push(VenuePricePoint {
+                    timestamp: snapshot.captured_at,
+                    price: snapshot.probability,
+                    provider: snapshot.provider.clone(),
+                });
+            }
+        }
+        state.record_venue_history(symbol, venue_points).await;
 
         // One stripe column per distinct capture cutoff.
         let mut cutoffs: Vec<DateTime<Utc>> = snapshots
@@ -517,12 +585,14 @@ pub async fn generate_demo_state(reference_time: DateTime<Utc>) -> MonitoringSta
         }
     }
 
-    // Planned orders from the latest prices.
+    // Planned orders from the latest prices, plus the strategy decision log
+    // (REQ-023) recording why each rebalance action was taken.
     let latest: Vec<PricePoint> = series
         .iter()
         .filter_map(|(_, points)| points.last().cloned())
         .collect();
     state.set_orders(demo_orders(&latest)).await;
+    state.set_decisions(demo_decisions(reference_time)).await;
 
     // Bot-monitoring view (R6): wallet, positions and placed orders.
     let wallet = demo_wallet(&latest);

@@ -5,6 +5,12 @@ concrete acceptance criteria. Requirements R1–R7 describe the feature; R8–R1
 describe the process the issue itself mandates (and are satisfied by this case
 study).
 
+> **Tracking note:** this document is the narrative summary. Granular,
+> de-duplicated tracking with per-requirement evidence, dependencies, history,
+> decisions, and open issues lives in
+> [`requirements/`](requirements/README.md) (REQ-001…REQ-033). When the two
+> disagree, the register is authoritative.
+
 ## R1 — Web view monitoring prices against prediction markets
 
 > "For example we have bitcoin price, and we should be able to see according to

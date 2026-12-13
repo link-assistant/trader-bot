@@ -117,6 +117,29 @@ pub struct PredictionSnapshot {
     pub close_time: Option<DateTime<Utc>>,
     /// When the snapshot was captured.
     pub captured_at: DateTime<Utc>,
+    /// Identifier of the prediction venue that produced this snapshot
+    /// (e.g. "MANIFOLD", "POLYMARKET", "SIMULATED") — the cross-venue
+    /// provenance for the multi-venue range derivation (REQ-005).
+    pub provider: String,
+}
+
+/// A venue-provided time+price history point (REQ-013).
+///
+/// Prediction venues expose their own price time series (Polymarket's CLOB
+/// price history, Manifold's oracle feed). These points are the raw
+/// time+price data the monitoring view consumes alongside the exchange
+/// candles — not derived from snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VenuePricePoint {
+    /// When the price was observed by the venue.
+    pub timestamp: DateTime<Utc>,
+    /// The observed price (probability for binary markets, oracle price
+    /// for oracle feeds).
+    pub price: f64,
+    /// Identifier of the venue that observed the price (e.g. "MANIFOLD",
+    /// "POLYMARKET") — provenance for the multi-venue history overlay
+    /// (REQ-013 / REQ-005).
+    pub provider: String,
 }
 
 impl PredictionSnapshot {
@@ -497,6 +520,7 @@ mod tests {
             volume: 1000.0,
             close_time: None,
             captured_at: Utc.with_ymd_and_hms(2026, 12, 12, 0, 0, 0).unwrap(),
+            provider: "TEST".to_string(),
         }
     }
 
@@ -578,6 +602,7 @@ mod tests {
                 volume: 1_000.0,
                 close_time: None,
                 captured_at: Utc.with_ymd_and_hms(2026, 12, 12, 0, 0, 0).unwrap(),
+                provider: "TEST".to_string(),
             },
             PredictionSnapshot {
                 market_id: "above-105k".to_string(),
@@ -589,6 +614,7 @@ mod tests {
                 volume: 800.0,
                 close_time: None,
                 captured_at: Utc.with_ymd_and_hms(2026, 12, 12, 0, 0, 0).unwrap(),
+                provider: "TEST".to_string(),
             },
         ];
         let bands = build_likelihood_bands(&snapshots, 100_000.0, 0.05, 6);

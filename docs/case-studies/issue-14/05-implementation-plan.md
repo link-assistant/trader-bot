@@ -10,7 +10,7 @@ This PR lands the first implementation slice alongside the case study:
 
 | Planned step | Status | Where |
 | --- | --- | --- |
-| 1.1 `prediction` module (trait + types) | ✅ Done (adapted: `PredictionMarket`, `PredictionSnapshot`, `LikelihoodBand` instead of range buckets) | `src/prediction/types.rs`, `src/prediction/provider.rs` |
+| 1.1 `prediction` module (trait + types) | ✅ Done (`PredictionMarket`, `PredictionSnapshot`; the ±5% `LikelihoodBand` window was later replaced by the strike-survival `RangeDistribution`, see DEC-004) | `src/prediction/types.rs`, `src/prediction/provider.rs` |
 | 1.2 `ManifoldProvider` | ✅ Done (perp markets derive a bullish proxy from long/short pools; `probability: null` handled) | `src/prediction/manifold.rs` |
 | 1.6 `SimulatedPredictionProvider` | ✅ Done | `src/prediction/simulated.rs` |
 | 1.7 Projection math | ✅ Done client-side (dashed continuation to most-likely band midpoint) | `web/app.js` |
@@ -20,9 +20,10 @@ This PR lands the first implementation slice alongside the case study:
 | `--monitor` CLI mode | ✅ Done (`--monitor-bind`, `--monitor-port`, `--monitor-interval`) | `src/cli.rs`, `src/main.rs` |
 | GitHub Pages demo | ✅ Done (static `web/` deploy + deterministic demo payload + demo badge fallback) | `.github/workflows/pages.yml`, `src/monitoring/demo.rs`, `web/data/overview.json` |
 | `--monitor-export` demo export | ✅ Done (writes `web/data/overview.json` through the same `OverviewResponse` shape as the live API) | `src/monitoring/demo.rs`, `src/cli.rs` |
-| 1.3/1.4 Polymarket/Kalshi providers | ⏳ Planned | — |
-| 1.5 `RangeAggregator` cross-venue merge | ⏳ Planned | — |
-| Phase 2 WebSocket streaming + Binance adapter | ⏳ Planned | — |
+| Phase 5 monitoring stack | ✅ Done (Prometheus scrape config, Alertmanager rules, Grafana dashboard JSON + README) | `docs/monitoring/` |
+| 1.3/1.4 Polymarket/Kalshi providers | ✅ Polymarket done (`src/prediction/polymarket.rs`); Kalshi still planned | `src/prediction/polymarket.rs` |
+| 1.5 `RangeAggregator` cross-venue merge | ✅ Done as `AggregatedPredictionProvider` (venue-prefixed ids, fan-out discovery, merged bands) | `src/prediction/aggregate.rs` |
+| Phase 2 WebSocket streaming + Binance adapter | ✅ Done (browser WS feeds in `web/streams.js`; Binance REST live prices via `--monitor-live-prices`) | `web/streams.js`, `src/prediction/binance.rs` |
 
 ## 1. Phased roadmap
 
@@ -145,7 +146,7 @@ WS reconnect logic must be tested on Windows too).
 - [x] Implementation in the same PR as the docs (review request): R1–R6 delivered
   (web view, likelihood stripes, dashed projection to resolution horizon, R4
   p10/p90 overlays, R5 live Binance prices + Manifold venue, R6 bot monitoring
-  panels + chart markers) plus metrics/health monitoring systems — **this PR**.
+  panels + chart markers) plus metrics/health monitoring systems — **PR #15**.
   Re-review findings were verified against the live server and fixed: the price
   line and its overlays stay inside the viewport (price history and stripe
   columns share one time-bucket grid), `--monitor-live-prices` history is
@@ -153,6 +154,13 @@ WS reconnect logic must be tested on Windows too).
   and the browser stream adapters parse the venues' real frames (Binance USDT
   trade stream, Kraken array-pair ticker, Coinbase `match`/`last_match`,
   Bitfinex batched trades).
+- [x] Remaining requirement gaps closed — **PR #16** (this branch): Polymarket
+  venue + multi-venue aggregation (REQ-005/018), venue-provided time+price
+  history (REQ-013), time-varying p10/p50/p90 overlay (REQ-014), chart fed by
+  the live venue stream (REQ-017), configured-account monitoring + strategy
+  decision log (REQ-019/023), and `docs/monitoring/` stack artifacts
+  (REQ-024). Per-requirement status:
+  [`requirements/status.md`](requirements/status.md).
 
 ## 6. PR logistics for this documentation + implementation PR
 

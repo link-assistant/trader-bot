@@ -23,7 +23,7 @@ use crate::domain::{
     Money, Order, OrderDirection, OrderStatus, OrderType, PlannedOrders, Position, Wallet,
 };
 use crate::exchange::MarketData;
-use crate::prediction::{LikelihoodBand, PredictionSnapshot, RangeDistribution};
+use crate::prediction::{LikelihoodBand, PredictionSnapshot, RangeDistribution, VenuePricePoint};
 
 /// Maximum number of prediction snapshots kept per symbol.
 const MAX_SNAPSHOTS_PER_SYMBOL: usize = 500;
@@ -34,8 +34,14 @@ const MAX_PRICE_POINTS_PER_SYMBOL: usize = 1000;
 /// Maximum number of band history entries kept per symbol.
 const MAX_BAND_ENTRIES_PER_SYMBOL: usize = 500;
 
+/// Maximum number of venue-provided history points kept per symbol (REQ-013).
+const MAX_VENUE_POINTS_PER_SYMBOL: usize = 1000;
+
 /// Maximum number of placed orders kept for the bot-monitoring view.
 const MAX_TRADES: usize = 200;
+
+/// Maximum number of strategy decisions kept (REQ-023).
+const MAX_DECISIONS: usize = 200;
 
 /// Truncates a timestamp to millisecond precision (Safari-safe serialization).
 fn to_millis(time: DateTime<Utc>) -> DateTime<Utc> {
@@ -227,6 +233,24 @@ pub struct FeedHealth {
     pub last_error: Option<String>,
 }
 
+/// A recorded strategy decision (REQ-023): one rebalance action with the
+/// reason it was taken, surfaced in the bot-monitoring view.
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionSnapshot {
+    /// Trading symbol the decision acts on.
+    pub symbol: String,
+    /// Exchange the decision trades on.
+    pub exchange: String,
+    /// Buy or sell.
+    pub direction: OrderDirection,
+    /// Number of lots the decision trades.
+    pub lots: u32,
+    /// Why the decision was taken (allocation drift, priority, ...).
+    pub reason: String,
+    /// When the decision was recorded.
+    pub decided_at: DateTime<Utc>,
+}
+
 /// Shared monitoring state guarded by async locks.
 #[derive(Debug, Default)]
 pub struct MonitoringState {
@@ -243,6 +267,12 @@ pub struct MonitoringState {
     feed_health: RwLock<HashMap<String, FeedHealth>>,
     refresh_count: RwLock<u64>,
     updated_at: RwLock<Option<DateTime<Utc>>>,
+    /// Prediction venues behind the data feeds (REQ-018).
+    venues: RwLock<Vec<String>>,
+    /// Venue-provided time+price history per symbol (REQ-013).
+    venue_history: RwLock<HashMap<String, Vec<VenuePricePoint>>>,
+    /// Strategy decision log (REQ-023).
+    decisions: RwLock<Vec<DecisionSnapshot>>,
 }
 
 impl MonitoringState {
@@ -515,6 +545,69 @@ impl MonitoringState {
     pub async fn updated_at(&self) -> Option<DateTime<Utc>> {
         *self.updated_at.read().await
     }
+
+    /// Records the prediction venues behind the data feeds (REQ-018).
+    pub async fn set_venues(&self, venues: Vec<String>) {
+        *self.venues.write().await = venues;
+    }
+
+    /// Returns the prediction venues behind the data feeds (REQ-018).
+    #[must_use]
+    pub async fn venues(&self) -> Vec<String> {
+        self.venues.read().await.clone()
+    }
+
+    /// Records venue-provided time+price history for a symbol (REQ-013).
+    ///
+    /// Points are deduplicated by `(timestamp, provider)` — the same venue
+    /// bucket must not be stored twice when a refresh re-delivers history —
+    /// and the series is capped at [`MAX_VENUE_POINTS_PER_SYMBOL`] points,
+    /// keeping the most recent.
+    pub async fn record_venue_history(&self, symbol: &str, points: Vec<VenuePricePoint>) {
+        if points.is_empty() {
+            return;
+        }
+        let mut history = self.venue_history.write().await;
+        let series = history.entry(symbol.to_string()).or_default();
+        let mut seen: std::collections::HashSet<(i64, String)> = series
+            .iter()
+            .map(|point| (point.timestamp.timestamp_millis(), point.provider.clone()))
+            .collect();
+        for point in points {
+            let key = (point.timestamp.timestamp_millis(), point.provider.clone());
+            if seen.insert(key) {
+                series.push(point);
+            }
+        }
+        // Keep the most recent points: sort by time, then trim the front.
+        series.sort_by_key(|point| point.timestamp);
+        if series.len() > MAX_VENUE_POINTS_PER_SYMBOL {
+            let overflow = series.len() - MAX_VENUE_POINTS_PER_SYMBOL;
+            series.drain(0..overflow);
+        }
+    }
+
+    /// Returns venue-provided time+price history grouped by symbol (REQ-013).
+    #[must_use]
+    pub async fn venue_history(&self) -> HashMap<String, Vec<VenuePricePoint>> {
+        self.venue_history.read().await.clone()
+    }
+
+    /// Replaces the strategy decision log (REQ-023), capped at
+    /// [`MAX_DECISIONS`] entries (the most recent are kept).
+    pub async fn set_decisions(&self, mut decisions: Vec<DecisionSnapshot>) {
+        if decisions.len() > MAX_DECISIONS {
+            let overflow = decisions.len() - MAX_DECISIONS;
+            decisions.drain(0..overflow);
+        }
+        *self.decisions.write().await = decisions;
+    }
+
+    /// Returns the strategy decision log (REQ-023).
+    #[must_use]
+    pub async fn decisions(&self) -> Vec<DecisionSnapshot> {
+        self.decisions.read().await.clone()
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +639,7 @@ mod tests {
             volume: 0.0,
             close_time: None,
             captured_at: Utc::now(),
+            provider: "SIMULATED".to_string(),
         }
     }
 

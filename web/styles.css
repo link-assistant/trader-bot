@@ -96,6 +96,16 @@ header h1 {
   color: #ffffff;
 }
 
+/* Prediction venue chips (REQ-018): same pills as the symbol tabs, with a
+   leading label so the row reads as a selector, not more symbols. */
+.venue-bar {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .legend {
   display: flex;
   gap: 16px;
