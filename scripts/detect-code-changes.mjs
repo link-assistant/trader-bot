@@ -29,7 +29,7 @@
  * Outputs (written to GITHUB_OUTPUT):
  *   - rs-changed: 'true' if any .rs files changed
  *   - toml-changed: 'true' if any .toml files changed
- *   - mjs-changed: 'true' if any .mjs files changed
+ *   - mjs-changed: 'true' if any .mjs or .js files changed
  *   - docs-changed: 'true' if any .md files changed
  *   - workflow-changed: 'true' if any .github/workflows/ files changed
  *   - any-code-changed: 'true' if any code files changed (excludes docs, changelog.d, experiments, examples)
@@ -155,8 +155,10 @@ function detectChanges() {
   const tomlChanged = changedFiles.some((file) => file.endsWith('.toml'));
   setOutput('toml-changed', tomlChanged ? 'true' : 'false');
 
-  // Detect .mjs file changes (scripts)
-  const mjsChanged = changedFiles.some((file) => file.endsWith('.mjs'));
+  // Detect .mjs/.js file changes (scripts and the web frontend)
+  const mjsChanged = changedFiles.some(
+    (file) => file.endsWith('.mjs') || file.endsWith('.js'),
+  );
   setOutput('mjs-changed', mjsChanged ? 'true' : 'false');
 
   // Detect documentation changes (any .md file)

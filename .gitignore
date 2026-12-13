@@ -17,6 +17,9 @@ target/
 # Contains mutation testing data
 **/mutants.out*/
 
+# Node.js (browser smoke test tooling)
+node_modules/
+
 # IDE and editor files
 .idea/
 .vscode/

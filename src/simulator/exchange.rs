@@ -169,6 +169,34 @@ impl ExchangeProvider for SimulatedExchange {
         Ok(())
     }
 
+    async fn advance(&self) -> ExchangeResult<()> {
+        self.tick();
+        Ok(())
+    }
+
+    async fn override_price(&self, symbol: &str, price: Money) -> ExchangeResult<()> {
+        self.set_price(symbol, price.amount());
+        Ok(())
+    }
+
+    async fn get_orders(&self, account_id: &str) -> ExchangeResult<Vec<Order>> {
+        self.simulate_latency().await;
+        self.check_failure()?;
+
+        let accounts = self.accounts.read().unwrap();
+        let account = accounts.get(account_id).ok_or_else(|| {
+            ExchangeError::AuthenticationFailed(format!("Account {account_id} not found"))
+        })?;
+
+        let mut orders: Vec<Order> = account.orders.values().cloned().collect();
+        orders.sort_by(|a, b| {
+            b.created_at()
+                .cmp(&a.created_at())
+                .then_with(|| b.id().cmp(a.id()))
+        });
+        Ok(orders)
+    }
+
     async fn get_wallet(&self, account_id: &str) -> ExchangeResult<Wallet> {
         self.simulate_latency().await;
         self.check_failure()?;
