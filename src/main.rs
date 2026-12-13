@@ -9,6 +9,7 @@
 //! 4. Default values
 
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use std::sync::Arc;
 use std::time::Duration;
@@ -336,17 +337,28 @@ async fn monitor_mode(cli: &Cli, config: Option<trader_bot::config::AppConfig>) 
     info!("Running monitoring web view...");
 
     let interval = Duration::from_secs(cli.monitor_interval.unwrap_or(15));
-    let account_id = select_monitor_account(cli, config.as_ref());
+    let (account_id, configured_allocation) = select_monitor_account(cli, config.as_ref());
     if config.is_some() {
         info!("Monitoring configured account: {account_id}");
     } else {
         info!("No configuration loaded; monitoring simulated account {account_id}");
     }
 
-    // Target allocation so the bot's trading is visible in the view.
-    let mut target = DesiredAllocation::new();
-    target.set("BTC-USD", dec!(60));
-    target.set("ETH-USD", dec!(40));
+    // Target allocation: the configured account's own allocation when one is
+    // loaded (REQ-019), otherwise a BTC/ETH default so the panel always has
+    // something to trade.
+    let target = match configured_allocation {
+        Some(allocation) if !allocation.is_empty() => {
+            info!("Using configured target allocation: {}", allocation.len());
+            allocation
+        }
+        _ => {
+            let mut target = DesiredAllocation::new();
+            target.set("BTC-USD", dec!(60));
+            target.set("ETH-USD", dec!(40));
+            target
+        }
+    };
 
     match cli.monitor_venue.to_lowercase().as_str() {
         "manifold" => {
@@ -424,16 +436,22 @@ async fn monitor_mode(cli: &Cli, config: Option<trader_bot::config::AppConfig>) 
             // Simulated prediction markets tracking the same symbols: a strike
             // ladder per symbol (normal survival around the mean) so the
             // derived price-likelihood distribution is peaked like a real
-            // market instead of a single flat strike.
+            // market instead of a single flat strike. With a configured
+            // account the ladder follows that account's allocation symbols.
             let provider = Arc::new(SimulatedPredictionProvider::new());
+            let mut symbols: Vec<String> = target.symbols().cloned().collect();
+            symbols.sort();
+            if symbols.is_empty() {
+                symbols = vec!["BTC-USD".to_string(), "ETH-USD".to_string()];
+            }
             let mut markets: Vec<(String, String)> = Vec::new();
-            for (symbol, mean) in [("BTC-USD", 50_000.0_f64), ("ETH-USD", 3_000.0)] {
+            for symbol in &symbols {
+                let mean = default_price(symbol).to_f64().unwrap_or(100.0);
                 for slug in seed_strike_ladder(&provider, symbol, mean, 0.05).await {
-                    markets.push((slug, symbol.to_string()));
+                    markets.push((slug, symbol.clone()));
                 }
             }
 
-            let symbols = vec!["BTC-USD".to_string(), "ETH-USD".to_string()];
             let exchange = build_exchange(&symbols, &account_id);
             run_monitor(
                 exchange,
@@ -461,16 +479,29 @@ async fn monitor_mode(cli: &Cli, config: Option<trader_bot::config::AppConfig>) 
 ///
 /// `--monitor-account` selects an account by id; otherwise the first account
 /// of the loaded configuration is used; without a configuration the panel
-/// falls back to the private simulated `monitor_account`.
-fn select_monitor_account(cli: &Cli, config: Option<&trader_bot::config::AppConfig>) -> String {
-    if let Some(account) = &cli.monitor_account {
-        return account.clone();
+/// falls back to the private simulated `monitor_account`. Returns the account
+/// id and, when a configuration is loaded, that account's desired allocation
+/// so the panel trades the bot's own targets.
+fn select_monitor_account(
+    cli: &Cli,
+    config: Option<&trader_bot::config::AppConfig>,
+) -> (String, Option<DesiredAllocation>) {
+    if let Some(account_id) = &cli.monitor_account {
+        let allocation = config
+            .and_then(|config| config.all_accounts().find(|a| a.id == *account_id))
+            .map(|account| DesiredAllocation::from_map(account.desired_allocation.clone()));
+        return (account_id.clone(), allocation);
     }
     config
         .and_then(|config| config.all_accounts().next())
         .map_or_else(
-            || "monitor_account".to_string(),
-            |account| account.id.clone(),
+            || ("monitor_account".to_string(), None),
+            |account| {
+                (
+                    account.id.clone(),
+                    Some(DesiredAllocation::from_map(account.desired_allocation.clone())),
+                )
+            },
         )
 }
 
