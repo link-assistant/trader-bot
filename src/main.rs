@@ -51,10 +51,19 @@ async fn main() {
         return;
     }
 
-    // Monitoring web view mode is self-contained (simulated data), so it is
-    // handled before any configuration is loaded.
+    // Monitoring web view mode. The configuration is loaded first so the
+    // panel can watch the bot's configured accounts (REQ-019) when a config
+    // file is available; without one it falls back to a private simulated
+    // account.
     if cli.monitor {
-        monitor_mode(&cli).await;
+        let config = match cli.load_config() {
+            Ok(config) => config,
+            Err(e) => {
+                warn!("Failed to load configuration for monitoring: {e}");
+                None
+            }
+        };
+        monitor_mode(&cli, config).await;
         return;
     }
 
@@ -316,14 +325,23 @@ async fn demo_simulation(cli: &Cli) {
 /// price-range distributions, and the bot's trading activity on a fixed
 /// interval.
 ///
-/// The prediction venue is selected with `--monitor-venue` (`simulated` or
-/// `manifold`); `--monitor-market SLUG[=SYMBOL]` points the Manifold venue at
-/// real markets. `--monitor-live-prices` pulls live Binance tickers (R5) and
-/// `--monitor-cors` enables cross-origin API access.
-async fn monitor_mode(cli: &Cli) {
+/// The prediction venue is selected with `--monitor-venue` (`simulated`,
+/// `manifold`, `polymarket`, or `aggregated` = Manifold + Polymarket);
+/// `--monitor-market SLUG[=SYMBOL]` points the live venues at real markets.
+/// `--monitor-account` (or the first account of the loaded `config`) picks
+/// the account the panel watches (REQ-019). `--monitor-live-prices` pulls
+/// live Binance tickers (R5) and `--monitor-cors` enables cross-origin API
+/// access.
+async fn monitor_mode(cli: &Cli, config: Option<trader_bot::config::AppConfig>) {
     info!("Running monitoring web view...");
 
     let interval = Duration::from_secs(cli.monitor_interval.unwrap_or(15));
+    let account_id = select_monitor_account(cli, config.as_ref());
+    if config.is_some() {
+        info!("Monitoring configured account: {account_id}");
+    } else {
+        info!("No configuration loaded; monitoring simulated account {account_id}");
+    }
 
     // Target allocation so the bot's trading is visible in the view.
     let mut target = DesiredAllocation::new();
@@ -332,23 +350,75 @@ async fn monitor_mode(cli: &Cli) {
 
     match cli.monitor_venue.to_lowercase().as_str() {
         "manifold" => {
-            let markets = parse_market_specs(&cli.monitor_market);
-            if markets.is_empty() {
-                error!(
-                    "--monitor-venue manifold requires at least one --monitor-market \
-                     (SLUG or SLUG=SYMBOL), e.g. --monitor-market bitcoin-price=BTC-USD"
-                );
-                std::process::exit(1);
-            }
+            let markets = require_live_markets(cli);
             let symbols = unique_symbols(&markets);
             info!(
                 "Manifold venue: {} market(s), symbols: {}",
                 markets.len(),
                 symbols.join(", ")
             );
-            let exchange = build_exchange(&symbols);
+            let exchange = build_exchange(&symbols, &account_id);
             let provider = Arc::new(ManifoldProvider::new());
-            run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
+            run_monitor(
+                exchange,
+                provider,
+                symbols,
+                markets,
+                target,
+                interval,
+                &account_id,
+                cli,
+            )
+            .await;
+        }
+        "polymarket" => {
+            let markets = require_live_markets(cli);
+            let symbols = unique_symbols(&markets);
+            info!(
+                "Polymarket venue: {} market(s), symbols: {}",
+                markets.len(),
+                symbols.join(", ")
+            );
+            let exchange = build_exchange(&symbols, &account_id);
+            let provider = Arc::new(PolymarketProvider::new());
+            run_monitor(
+                exchange,
+                provider,
+                symbols,
+                markets,
+                target,
+                interval,
+                &account_id,
+                cli,
+            )
+            .await;
+        }
+        "aggregated" => {
+            let markets = require_live_markets(cli);
+            let symbols = unique_symbols(&markets);
+            info!(
+                "Aggregated venues (Manifold + Polymarket): {} market(s), symbols: {}",
+                markets.len(),
+                symbols.join(", ")
+            );
+            let exchange = build_exchange(&symbols, &account_id);
+            // REQ-005: one slug fans out to every venue; probabilities from
+            // multiple venues merge into one range.
+            let provider = Arc::new(AggregatedPredictionProvider::new(vec![
+                Arc::new(ManifoldProvider::new()) as Arc<dyn PredictionMarketProvider>,
+                Arc::new(PolymarketProvider::new()),
+            ]));
+            run_monitor(
+                exchange,
+                provider,
+                symbols,
+                markets,
+                target,
+                interval,
+                &account_id,
+                cli,
+            )
+            .await;
         }
         "simulated" => {
             // Simulated prediction markets tracking the same symbols: a strike
@@ -364,22 +434,67 @@ async fn monitor_mode(cli: &Cli) {
             }
 
             let symbols = vec!["BTC-USD".to_string(), "ETH-USD".to_string()];
-            let exchange = build_exchange(&symbols);
-            run_monitor(exchange, provider, symbols, markets, target, interval, cli).await;
+            let exchange = build_exchange(&symbols, &account_id);
+            run_monitor(
+                exchange,
+                provider,
+                symbols,
+                markets,
+                target,
+                interval,
+                &account_id,
+                cli,
+            )
+            .await;
         }
         venue => {
-            error!("unknown --monitor-venue {venue:?}; expected \"simulated\" or \"manifold\"");
+            error!(
+                "unknown --monitor-venue {venue:?}; expected \"simulated\", \"manifold\", \
+                 \"polymarket\", or \"aggregated\""
+            );
             std::process::exit(1);
         }
     }
+}
+
+/// Picks the account the monitoring panel watches (REQ-019).
+///
+/// `--monitor-account` selects an account by id; otherwise the first account
+/// of the loaded configuration is used; without a configuration the panel
+/// falls back to the private simulated `monitor_account`.
+fn select_monitor_account(cli: &Cli, config: Option<&trader_bot::config::AppConfig>) -> String {
+    if let Some(account) = &cli.monitor_account {
+        return account.clone();
+    }
+    config
+        .and_then(|config| config.all_accounts().next())
+        .map_or_else(
+            || "monitor_account".to_string(),
+            |account| account.id.clone(),
+        )
+}
+
+/// Parses and validates the `--monitor-market` list for a live venue.
+fn require_live_markets(cli: &Cli) -> Vec<(String, String)> {
+    let markets = parse_market_specs(&cli.monitor_market);
+    if markets.is_empty() {
+        error!(
+            "--monitor-venue {} requires at least one --monitor-market \
+             (SLUG or SLUG=SYMBOL), e.g. --monitor-market bitcoin-price=BTC-USD",
+            cli.monitor_venue
+        );
+        std::process::exit(1);
+    }
+    markets
 }
 
 /// Builds the simulated exchange with an instrument per tracked symbol.
 ///
 /// Prices use a mean-reverting model so the monitoring feed moves on every
 /// refresh (the review flagged the static default as a dead feed) while
-/// staying near the default price.
-fn build_exchange(symbols: &[String]) -> Arc<SimulatedExchange> {
+/// staying near the default price. The account the panel watches is created
+/// with the configured id (REQ-019) so the view tracks the bot's account.
+fn build_exchange(symbols: &[String], account_id: &str) -> Arc<SimulatedExchange> {
     let exchange = SimulatedExchange::new("USD");
     for symbol in symbols {
         let price = default_price(symbol);
@@ -393,7 +508,7 @@ fn build_exchange(symbols: &[String]) -> Arc<SimulatedExchange> {
             },
         );
     }
-    exchange.create_account("monitor_account", dec!(100_000));
+    exchange.create_account(account_id, dec!(100_000));
     Arc::new(exchange)
 }
 
@@ -464,6 +579,7 @@ fn unique_symbols(markets: &[(String, String)]) -> Vec<String> {
 }
 
 /// Wires the runner and server for one venue and serves until interrupted.
+#[allow(clippy::too_many_arguments)]
 async fn run_monitor<E, P>(
     exchange: Arc<E>,
     provider: Arc<P>,
@@ -471,6 +587,7 @@ async fn run_monitor<E, P>(
     markets: Vec<(String, String)>,
     target: DesiredAllocation,
     interval: Duration,
+    account_id: &str,
     cli: &Cli,
 ) where
     E: ExchangeProvider + 'static,
@@ -487,8 +604,9 @@ async fn run_monitor<E, P>(
         interval,
     )
     // R6: run a real rebalancing cycle each refresh so the view shows the
-    // bot's placed orders (status and fills), wallet, and positions.
-    .with_trading("monitor_account", target);
+    // bot's placed orders (status and fills), wallet, and positions. The
+    // account is the bot's configured account when one is loaded (REQ-019).
+    .with_trading(account_id, target);
 
     if cli.monitor_live_prices {
         runner = runner.with_live_prices(Arc::new(BinancePriceProvider::new()));

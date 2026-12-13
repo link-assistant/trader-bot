@@ -89,9 +89,17 @@ pub struct Cli {
     #[arg(long, env = "TRADER_BOT_MONITOR_INTERVAL")]
     pub monitor_interval: Option<u64>,
 
-    /// Prediction venue for the monitoring web view: "simulated" or "manifold".
+    /// Prediction venue for the monitoring web view: "simulated", "manifold",
+    /// "polymarket", or "aggregated" (Manifold + Polymarket, REQ-005).
     #[arg(long, default_value = "simulated", env = "TRADER_BOT_MONITOR_VENUE")]
     pub monitor_venue: String,
+
+    /// Account the monitoring panel watches (REQ-019).
+    ///
+    /// Defaults to the first account of the loaded configuration file;
+    /// without a configuration the panel uses a private simulated account.
+    #[arg(long, env = "TRADER_BOT_MONITOR_ACCOUNT")]
+    pub monitor_account: Option<String>,
 
     /// Prediction market to monitor: a slug, optionally with an explicit
     /// symbol (`slug=SYMBOL`, e.g. `bitcoin-price=BTC-USD`). Repeatable, or
@@ -266,8 +274,12 @@ pub struct RuntimeConfig {
     pub monitor_port: u16,
     /// Refresh interval in seconds for the monitoring loop.
     pub monitor_interval: Option<u64>,
-    /// Prediction venue for the monitoring web view ("simulated" or "manifold").
+    /// Prediction venue for the monitoring web view ("simulated", "manifold",
+    /// "polymarket", or "aggregated").
     pub monitor_venue: String,
+    /// Account the monitoring panel watches (defaults to the first
+    /// configured account; REQ-019).
+    pub monitor_account: Option<String>,
     /// Prediction markets to monitor (slugs, optionally `=SYMBOL`).
     pub monitor_market: Vec<String>,
     /// CORS enabled for the monitoring API.
@@ -304,6 +316,7 @@ impl RuntimeConfig {
             monitor_port: cli.monitor_port,
             monitor_interval: cli.monitor_interval,
             monitor_venue: cli.monitor_venue,
+            monitor_account: cli.monitor_account,
             monitor_market: cli.monitor_market,
             monitor_cors: cli.monitor_cors,
             monitor_live_prices: cli.monitor_live_prices,
@@ -376,6 +389,7 @@ impl RuntimeConfig {
                 }
             },
             monitor_venue: getenv("TRADER_BOT_MONITOR_VENUE", "simulated"),
+            monitor_account: std::env::var("TRADER_BOT_MONITOR_ACCOUNT").ok(),
             monitor_market: {
                 let raw = getenv("TRADER_BOT_MONITOR_MARKET", "");
                 if raw.is_empty() {
