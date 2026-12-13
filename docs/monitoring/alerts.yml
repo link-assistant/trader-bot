@@ -1,0 +1,55 @@
+# Alertmanager rules for the trader-bot monitoring view (REQ-024).
+#
+# Load into Alertmanager (`rule_files:` in alertmanager.yml) with Prometheus
+# evaluating them. Metric names come from `render_metrics` in
+# src/monitoring/server.rs.
+
+groups:
+  - name: trader-bot-feeds
+    rules:
+      - alert: TraderBotFeedDown
+        expr: trader_bot_feed_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Data feed {{ $labels.feed }} is down"
+          description: >-
+            Feed {{ $labels.feed }} has reported up=0 for 5 minutes.
+            Prices, predictions, or trading data from this feed are stale.
+
+      - alert: TraderBotFeedFailureSpike
+        expr: rate(trader_bot_feed_failures_total[5m]) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Feed {{ $labels.feed }} failure spike"
+          description: >-
+            Feed {{ $labels.feed }} is failing more than ~12 attempts per
+            minute over the last 10 minutes (order rejections, API errors,
+            or WebSocket reconnect storms).
+
+      - alert: TraderBotFeedDataStale
+        expr: (time() * 1000 - trader_bot_feed_last_success_timestamp_ms) > 300000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Feed {{ $labels.feed }} data is stale"
+          description: >-
+            Feed {{ $labels.feed }} has not recorded a successful update in
+            over 5 minutes.
+
+  - name: trader-bot-refresh
+    rules:
+      - alert: TraderBotRefreshStalled
+        expr: increase(trader_bot_refresh_total[10m]) == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Monitoring refresh loop stalled"
+          description: >-
+            No monitoring refresh cycle completed in the last 10 minutes.
+            The web view is serving stale data.

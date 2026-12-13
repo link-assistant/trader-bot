@@ -1,0 +1,24 @@
+# Prometheus scrape configuration for the trader-bot monitoring view (REQ-024).
+#
+# The bot serves Prometheus text exposition at GET /api/v1/metrics.
+# Adjust the target host/port to wherever the bot runs; the default monitor
+# bind is 127.0.0.1:3000 (see `trader-bot --monitor --help`).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: trader-bot
+
+scrape_configs:
+  - job_name: trader-bot
+    metrics_path: /api/v1/metrics
+    static_configs:
+      - targets: ["127.0.0.1:3000"]
+        labels:
+          instance: trader-bot-local
+
+  # Optional: scrape Alertmanager itself alongside the bot.
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["127.0.0.1:9093"]

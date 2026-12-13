@@ -236,14 +236,22 @@ trader-bot
     env TRADER_BOT_MONITOR_INTERVAL
 
   --monitor-venue <venue>
-    Prediction venue: "simulated" or "manifold"
+    Prediction venue: "simulated", "manifold", "polymarket", or
+    "aggregated" (Manifold + Polymarket fan-out)
     default simulated
     env TRADER_BOT_MONITOR_VENUE
 
   --monitor-market <SLUG[=SYMBOL]>
     Prediction market to monitor (repeatable or comma-separated);
-    symbol is inferred from the slug unless given explicitly
+    symbol is inferred from the slug unless given explicitly.
+    Required for the live venues (manifold, polymarket, aggregated)
     env TRADER_BOT_MONITOR_MARKET
+
+  --monitor-account <account-id>
+    Account the monitoring panel watches; defaults to the first
+    account of the loaded configuration file, or a private simulated
+    account without one
+    env TRADER_BOT_MONITOR_ACCOUNT
 
   --monitor-cors
     Enable CORS for the monitoring API
@@ -284,16 +292,25 @@ trader-bot --monitor --monitor-venue manifold \
   --monitor-market bitcoin-above-55k-before-the-end-of \
   --monitor-market will-ethereum-reach-3000-before-eoy
 
+# Live Polymarket markets (Gamma slug; one market fans out per venue in
+# "aggregated" mode, where probabilities from both venues merge into one
+# range and venues that do not know the slug are skipped)
+trader-bot --monitor --monitor-venue aggregated \
+  --monitor-market will-bitcoin-dip-to-35000-by-december-31-2026
+
 # Live Binance prices alongside simulated prediction markets
 trader-bot --monitor --monitor-live-prices
 ```
 
 The view shows the price line, blue likelihood stripes whose opacity tracks
 the prediction-market probability, a dashed projection toward the most likely
-outcome spanning the markets' resolution horizon, p10/p90 price overlays
-derived from the prediction distribution, and panels for wallet, positions,
-order activity and feed health. A JSON API (`/api/v1/...`, including
-Prometheus-style `/api/v1/metrics` and `/api/v1/health`) backs the frontend.
+outcome spanning the markets' resolution horizon, p10/p50/p90 prediction
+overlay lines derived from the prediction distribution, venue chips to switch
+between prediction venues, and panels for wallet, positions, order activity,
+strategy decisions and feed health. A JSON API (`/api/v1/...`, including
+Prometheus-style `/api/v1/metrics` and `/api/v1/health`) backs the frontend;
+operational artifacts (Prometheus scrape config, Alertmanager rules, Grafana
+dashboard JSON) live under [`docs/monitoring/`](docs/monitoring/README.md).
 
 The view also streams live prices directly from the browser over public
 WebSocket feeds (Binance, Kraken, Coinbase, Bitfinex — no API keys, no

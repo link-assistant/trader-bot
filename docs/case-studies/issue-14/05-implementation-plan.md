@@ -20,9 +20,10 @@ This PR lands the first implementation slice alongside the case study:
 | `--monitor` CLI mode | ✅ Done (`--monitor-bind`, `--monitor-port`, `--monitor-interval`) | `src/cli.rs`, `src/main.rs` |
 | GitHub Pages demo | ✅ Done (static `web/` deploy + deterministic demo payload + demo badge fallback) | `.github/workflows/pages.yml`, `src/monitoring/demo.rs`, `web/data/overview.json` |
 | `--monitor-export` demo export | ✅ Done (writes `web/data/overview.json` through the same `OverviewResponse` shape as the live API) | `src/monitoring/demo.rs`, `src/cli.rs` |
-| 1.3/1.4 Polymarket/Kalshi providers | ⏳ Planned | — |
-| 1.5 `RangeAggregator` cross-venue merge | ⏳ Planned | — |
-| Phase 2 WebSocket streaming + Binance adapter | ⏳ Planned | — |
+| Phase 5 monitoring stack | ✅ Done (Prometheus scrape config, Alertmanager rules, Grafana dashboard JSON + README) | `docs/monitoring/` |
+| 1.3/1.4 Polymarket/Kalshi providers | ✅ Polymarket done (`src/prediction/polymarket.rs`); Kalshi still planned | `src/prediction/polymarket.rs` |
+| 1.5 `RangeAggregator` cross-venue merge | ✅ Done as `AggregatedPredictionProvider` (venue-prefixed ids, fan-out discovery, merged bands) | `src/prediction/aggregate.rs` |
+| Phase 2 WebSocket streaming + Binance adapter | ✅ Done (browser WS feeds in `web/streams.js`; Binance REST live prices via `--monitor-live-prices`) | `web/streams.js`, `src/prediction/binance.rs` |
 
 ## 1. Phased roadmap
 
