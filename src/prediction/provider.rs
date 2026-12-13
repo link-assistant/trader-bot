@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use thiserror::Error;
 
-use super::{PredictionMarket, PredictionMarketInfo, PredictionSnapshot};
+use super::{PredictionMarket, PredictionMarketInfo, PredictionSnapshot, VenuePricePoint};
 
 /// Errors returned by prediction-market providers.
 #[derive(Debug, Error)]
@@ -66,6 +66,25 @@ pub trait PredictionMarketProvider: Send + Sync {
     /// Looks up a single market by its slug.
     async fn get_market(&self, slug: &str) -> PredictionResult<PredictionMarket>;
 
+    /// Discovers all markets at this venue that track the given slug.
+    ///
+    /// Single-market venues keep the default (the one market with that
+    /// slug); venues that list several related markets for one tracked
+    /// symbol override this. The aggregated provider fans this out across
+    /// all its venues so one slug can collect markets from ≥2 venues
+    /// (REQ-005).
+    async fn discover_markets(&self, slug: &str) -> PredictionResult<Vec<PredictionMarket>> {
+        Ok(vec![self.get_market(slug).await?])
+    }
+
+    /// Identifiers of the prediction venues behind this provider.
+    ///
+    /// Single-venue providers return their own id; the aggregated provider
+    /// returns the ids of all venues it aggregates (REQ-018).
+    fn venue_ids(&self) -> Vec<String> {
+        vec![self.id().to_string()]
+    }
+
     /// Searches markets by a free-text term.
     async fn search_markets(
         &self,
@@ -78,6 +97,17 @@ pub trait PredictionMarketProvider: Send + Sync {
         &self,
         market_ids: &[String],
     ) -> PredictionResult<HashMap<String, f64>>;
+
+    /// Fetches the venue-provided time+price history for one market (REQ-013).
+    ///
+    /// Venues that expose a price time series (Polymarket's CLOB price
+    /// history, Manifold's oracle feed) return their own buckets; venues
+    /// without one keep the default empty response so the monitoring layer
+    /// simply has no venue history to overlay.
+    async fn market_history(&self, slug: &str) -> PredictionResult<Vec<VenuePricePoint>> {
+        let _ = slug;
+        Ok(Vec::new())
+    }
 
     /// Builds a snapshot of a market for chart storage.
     ///
@@ -99,6 +129,7 @@ pub trait PredictionMarketProvider: Send + Sync {
             volume: market.volume,
             close_time: market.close_time,
             captured_at: chrono::Utc::now(),
+            provider: self.id().to_string(),
         })
     }
 }

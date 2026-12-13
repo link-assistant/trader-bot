@@ -11,6 +11,9 @@
 //! - `GET /api/v1/band-history` — likelihood band history per symbol
 //! - `GET /api/v1/ranges` — price-range distributions (R4 overlays)
 //! - `GET /api/v1/orders` — the bot's planned orders
+//! - `GET /api/v1/decisions` — strategy decision log (REQ-023)
+//! - `GET /api/v1/venues` — prediction venues behind the feeds (REQ-018)
+//! - `GET /api/v1/venue-history` — venue-provided time+price history (REQ-013)
 //! - `GET /api/v1/trading` — wallet, positions and placed orders (R6)
 //! - `GET /api/v1/overview` — everything above in one payload
 //! - `GET /`, `/app.js`, `/streams.js`, `/cache.js`, `/styles.css`,
@@ -33,11 +36,11 @@ use serde::Serialize;
 use tower_http::cors::CorsLayer;
 
 use super::state::{
-    BandHistoryEntry, FeedHealth, MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint,
-    WalletSnapshot,
+    BandHistoryEntry, DecisionSnapshot, FeedHealth, MonitoringState, OrderSnapshot,
+    PositionSnapshot, PricePoint, WalletSnapshot,
 };
 use crate::domain::PlannedOrders;
-use crate::prediction::{LikelihoodBand, PredictionSnapshot, RangeDistribution};
+use crate::prediction::{LikelihoodBand, PredictionSnapshot, RangeDistribution, VenuePricePoint};
 
 /// Embedded frontend assets (no build step required).
 const INDEX_HTML: &str = include_str!("../../web/index.html");
@@ -91,6 +94,12 @@ pub struct OverviewResponse {
     positions: Vec<PositionSnapshot>,
     /// Orders the bot actually placed, with status and fills (R6).
     trades: Vec<OrderSnapshot>,
+    /// Prediction venues behind the data feeds (REQ-018).
+    venues: Vec<String>,
+    /// Venue-provided time+price history per symbol (REQ-013).
+    venue_history: BTreeMap<String, Vec<VenuePricePoint>>,
+    /// Strategy decision log (REQ-023).
+    decisions: Vec<DecisionSnapshot>,
     /// When the state was last refreshed.
     updated_at: Option<DateTime<Utc>>,
 }
@@ -109,6 +118,9 @@ impl OverviewResponse {
             wallet: state.wallet().await,
             positions: state.positions().await,
             trades: state.trades().await,
+            venues: state.venues().await,
+            venue_history: state.venue_history().await.into_iter().collect(),
+            decisions: state.decisions().await,
             updated_at: state.updated_at().await,
         }
     }
@@ -300,6 +312,27 @@ async fn trading(State(state): State<Arc<MonitoringState>>) -> impl IntoResponse
     }))
 }
 
+/// Strategy decision log: `GET /api/v1/decisions` (REQ-023).
+async fn decisions(State(state): State<Arc<MonitoringState>>) -> impl IntoResponse {
+    Json(state.decisions().await)
+}
+
+/// Prediction venues behind the data feeds: `GET /api/v1/venues` (REQ-018).
+async fn venues(State(state): State<Arc<MonitoringState>>) -> impl IntoResponse {
+    Json(state.venues().await)
+}
+
+/// Venue-provided time+price history: `GET /api/v1/venue-history` (REQ-013).
+async fn venue_history(State(state): State<Arc<MonitoringState>>) -> impl IntoResponse {
+    Json(
+        state
+            .venue_history()
+            .await
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
 /// Everything at once: `GET /api/v1/overview`.
 async fn overview(State(state): State<Arc<MonitoringState>>) -> impl IntoResponse {
     Json(OverviewResponse::from_state(&state).await)
@@ -377,6 +410,9 @@ pub fn router(state: Arc<MonitoringState>, cors: bool) -> Router {
         .route("/api/v1/band-history", get(band_history))
         .route("/api/v1/ranges", get(ranges))
         .route("/api/v1/orders", get(orders))
+        .route("/api/v1/decisions", get(decisions))
+        .route("/api/v1/venues", get(venues))
+        .route("/api/v1/venue-history", get(venue_history))
         .route("/api/v1/trading", get(trading))
         .route("/api/v1/overview", get(overview))
         .route("/", get(index))

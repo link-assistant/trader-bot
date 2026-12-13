@@ -24,7 +24,9 @@ use crate::prediction::{
 use crate::strategy::{BalancerConfig, BalancerEngine, RebalancePlan};
 
 use super::cache::TtlCache;
-use super::state::{MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot};
+use super::state::{
+    DecisionSnapshot, MonitoringState, OrderSnapshot, PositionSnapshot, PricePoint, WalletSnapshot,
+};
 
 /// Default refresh interval for the monitoring loop.
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -67,6 +69,8 @@ struct CachedMarket {
     oracle_currency: Option<String>,
     volume: f64,
     close_time: Option<DateTime<Utc>>,
+    /// Venue that lists this market (snapshot provenance, REQ-005).
+    provider: String,
 }
 
 impl CachedMarket {
@@ -80,6 +84,7 @@ impl CachedMarket {
             oracle_currency: market.oracle_currency.clone(),
             volume: market.volume,
             close_time: market.close_time,
+            provider: market.provider.clone(),
         }
     }
 
@@ -97,6 +102,7 @@ impl CachedMarket {
             volume: self.volume,
             close_time: self.close_time,
             captured_at,
+            provider: self.provider.clone(),
         }
     }
 }
@@ -453,16 +459,41 @@ where
     /// Loads metadata for slugs not yet cached (retries until at least one
     /// market is available, then stops retrying to avoid hammering a dead
     /// venue).
+    ///
+    /// Uses [`PredictionMarketProvider::discover_markets`] so one slug can
+    /// collect markets from every venue the provider aggregates (REQ-005),
+    /// records the venue list for the web view (REQ-018), and pulls each
+    /// venue's own time+price history once (REQ-013).
     async fn load_market_metadata(&mut self) {
         if !self.market_cache.is_empty() {
             return;
         }
         for (slug, symbol) in &self.markets {
-            match self.provider.get_market(slug).await {
-                Ok(market) => self
-                    .market_cache
-                    .push(CachedMarket::from_market(&market, symbol)),
-                Err(e) => warn!("failed to load prediction market {slug}: {e}"),
+            match self.provider.discover_markets(slug).await {
+                Ok(markets) => {
+                    for market in markets {
+                        self.market_cache
+                            .push(CachedMarket::from_market(&market, symbol));
+                    }
+                }
+                Err(e) => warn!("failed to load prediction markets for {slug}: {e}"),
+            }
+        }
+
+        // Venues behind this provider (REQ-018): the aggregated provider
+        // lists every venue it fans out to.
+        self.state.set_venues(self.provider.venue_ids()).await;
+
+        // Venue-provided time+price history (REQ-013): fetched once per
+        // slug; venues without a history endpoint return empty and are
+        // simply skipped.
+        for (slug, symbol) in &self.markets {
+            match self.provider.market_history(slug).await {
+                Ok(points) if !points.is_empty() => {
+                    self.state.record_venue_history(symbol, points).await;
+                }
+                Ok(_) => {}
+                Err(e) => warn!("failed to load venue history for {slug}: {e}"),
             }
         }
     }
@@ -500,6 +531,9 @@ where
                 Ok(plan) => {
                     let orders = plan_to_orders(&plan, &config.account_id);
                     self.state.set_orders(orders).await;
+                    self.state
+                        .set_decisions(plan_to_decisions(&plan, now))
+                        .await;
                     self.state.record_feed_success(FEED_TRADING, now).await;
                 }
                 Err(e) => {
@@ -517,6 +551,9 @@ where
                 if let Some(error) = &result.error {
                     warn!("rebalance cycle incomplete: {error}");
                 }
+                self.state
+                    .set_decisions(plan_to_decisions(&result.plan, now))
+                    .await;
                 self.record_exchange_activity(&config.account_id, now).await;
                 if result.success {
                     self.state.record_feed_success(FEED_TRADING, now).await;
@@ -576,6 +613,39 @@ fn plan_to_orders(plan: &RebalancePlan, account_id: &str) -> PlannedOrders {
     orders.set_total_buy_value(plan.total_buy_value.clone());
     orders.set_total_sell_value(plan.total_sell_value.clone());
     orders
+}
+
+/// Converts a rebalance plan into the strategy decision log (REQ-023).
+///
+/// The reason is built from the action data: allocation drift between the
+/// current and target percentage, the trade direction, and the plan's
+/// priority ranking.
+fn plan_to_decisions(plan: &RebalancePlan, now: DateTime<Utc>) -> Vec<DecisionSnapshot> {
+    plan.actions
+        .iter()
+        .map(|action| {
+            let drift = (action.target_percent - action.current_percent)
+                .to_f64()
+                .unwrap_or(0.0);
+            let direction = if action.is_buy() { "buy" } else { "sell" };
+            DecisionSnapshot {
+                symbol: action.symbol.clone(),
+                exchange: action.exchange.clone(),
+                direction: action.direction,
+                lots: action.lots,
+                reason: format!(
+                    "{direction} {lots} lot(s) of {symbol} on {exchange}: allocation drifts from {current}% to {target}% ({drift:+.2} pp, priority #{priority})",
+                    lots = action.lots,
+                    symbol = action.symbol,
+                    exchange = action.exchange,
+                    current = action.current_percent,
+                    target = action.target_percent,
+                    priority = action.priority + 1,
+                ),
+                decided_at: now,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
