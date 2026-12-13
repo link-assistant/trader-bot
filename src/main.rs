@@ -8,8 +8,8 @@
 //! 3. Configuration file (lenv or json)
 //! 4. Default values
 
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::sync::Arc;
 use std::time::Duration;
@@ -499,7 +499,9 @@ fn select_monitor_account(
             |account| {
                 (
                     account.id.clone(),
-                    Some(DesiredAllocation::from_map(account.desired_allocation.clone())),
+                    Some(DesiredAllocation::from_map(
+                        account.desired_allocation.clone(),
+                    )),
                 )
             },
         )
