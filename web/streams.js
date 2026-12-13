@@ -306,14 +306,44 @@ class ExchangeStream {
   }
 }
 
-// Owns one stream per venue for the selected symbol.
+// Owns one stream per venue for the selected symbol. `onUpdate` reports
+// per-venue status (the side panel); `onPrice(id, price, at)` reports chart
+// ticks from a single venue: the highest-priority venue that is currently
+// live (adapter order = preference), so the chart line never jitters between
+// venues that disagree on the price.
 class StreamManager {
-  constructor(symbol, onUpdate) {
+  constructor(symbol, onUpdate, onPrice) {
     this.symbol = symbol;
     this.onUpdate = onUpdate;
+    this.onPrice = onPrice || null;
+    this.latest = new Map();
+    this.primaryVenue = null;
     this.streams = EXCHANGE_ADAPTERS.map(
-      (adapter) => new ExchangeStream(adapter, symbol, onUpdate),
+      (adapter) =>
+        new ExchangeStream(adapter, symbol, (id, update) => this.handleUpdate(id, update)),
     );
+  }
+
+  handleUpdate(id, update) {
+    this.latest.set(id, update);
+    this.onUpdate(id, update);
+    if (!this.onPrice) {
+      return;
+    }
+    const primary = this.latest.get(this.primaryVenue);
+    if (!primary || primary.status !== 'live') {
+      // (Re-)pick the highest-priority live venue.
+      for (const adapter of EXCHANGE_ADAPTERS) {
+        const state = this.latest.get(adapter.id);
+        if (state && state.status === 'live') {
+          this.primaryVenue = adapter.id;
+          break;
+        }
+      }
+    }
+    if (this.primaryVenue === id && update.status === 'live') {
+      this.onPrice(id, update.price, update.at);
+    }
   }
 
   start() {
@@ -326,6 +356,8 @@ class StreamManager {
     for (const stream of this.streams) {
       stream.stop();
     }
+    this.latest.clear();
+    this.primaryVenue = null;
   }
 }
 
@@ -358,8 +390,11 @@ function statusCell(state) {
   return html`<td class="warn" title=${state.message ?? ''}>error</td>`;
 }
 
-// Live exchange price panel: direct WebSocket feeds, no API keys.
-export function StreamsPanel({ symbol }) {
+// Live exchange price panel: direct WebSocket feeds, no API keys. The panel
+// keeps per-feed connectivity status; when `onPrice` is provided, throttled
+// ticks from the primary live venue also feed the price chart in real time
+// (REQ-017).
+export function StreamsPanel({ symbol, onPrice }) {
   const [states, setStates] = useState({});
 
   useEffect(() => {
@@ -368,20 +403,21 @@ export function StreamsPanel({ symbol }) {
     }
     const manager = new StreamManager(symbol, (id, update) => {
       setStates((previous) => ({ ...previous, [id]: update }));
-    });
+    }, onPrice);
     manager.start();
     return () => {
       manager.stop();
       setStates({});
     };
-  }, [symbol]);
+  }, [symbol, onPrice]);
 
   return html`
     <section class="panel">
       <h2>Live exchange streams</h2>
       <p class="muted">
         Direct WebSocket feeds from the browser — no API keys. Prices update
-        in real time while a venue is reachable.
+        in real time while a venue is reachable; the chart's price line
+        follows the highest-priority live venue.
       </p>
       <table>
         <thead>
